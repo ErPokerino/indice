@@ -9,11 +9,16 @@ export default function PdfPage({
   id,
   page,
   source,
+  url,
+  zoom = 1,
 }: {
   id: number;
   page: number;
   source?: Source | null;
+  url?: string;
+  zoom?: number;
 }) {
+  const originalUrl = url || "/api/docs/" + id + "/original";
   const canvas = useRef<HTMLCanvasElement>(null);
   const [pdf, setPdf] = useState<PDFDocumentProxy>();
   const [ratio, setRatio] = useState(400 / 505);
@@ -27,7 +32,7 @@ export default function PdfPage({
       ? "/node_modules/pdfjs-dist/"
       : "/pdfjs/";
     const task = getDocument({
-      url: "/api/docs/" + id + "/original",
+      url: originalUrl,
       useSystemFonts: true,
       cMapUrl: assets + "cmaps/",
       cMapPacked: true,
@@ -46,7 +51,7 @@ export default function PdfPage({
       active = false;
       void task.destroy();
     };
-  }, [id]);
+  }, [originalUrl]);
   useEffect(() => {
     let active = true;
     let render: RenderTask | undefined;
@@ -58,9 +63,12 @@ export default function PdfPage({
         .then(async (item) => {
           if (!active) return;
           const frame = item.getViewport({ scale: 1 });
-          const width =
+          const width = Math.min(
+            3600,
             Math.max(620, el.parentElement?.clientWidth || 0) *
-            Math.min(window.devicePixelRatio || 1, 2);
+              Math.min(window.devicePixelRatio || 1, 2) *
+              zoom,
+          );
           const vp = item.getViewport({ scale: width / frame.width });
           el.width = Math.ceil(vp.width);
           el.height = Math.ceil(vp.height);
@@ -77,13 +85,13 @@ export default function PdfPage({
       active = false;
       render?.cancel();
     };
-  }, [pdf, page]);
+  }, [pdf, page, zoom]);
   if (issue)
     return (
       <p role="alert">
         {issue}{" "}
         <a
-          href={"/api/docs/" + id + "/original"}
+          href={originalUrl}
           target="_blank"
           rel="noreferrer"
         >
@@ -92,8 +100,12 @@ export default function PdfPage({
       </p>
     );
   return (
-    <div className="pdf-page" style={{ aspectRatio: ratio }}>
+    <div
+      className="pdf-page"
+      style={zoom === 1 ? { aspectRatio: ratio } : { aspectRatio: ratio, width: zoom * 100 + "%" }}
+    >
       <canvas ref={canvas} aria-label={"Documento originale, pagina " + page} />
+      {!rendered && <p className="pdf-loading" role="status">Caricamento della pagina…</p>}
       {rendered &&
         source?.page === page &&
         source.rects.map(([x, y, x2, y2], i) => (

@@ -1,11 +1,10 @@
-import io
 import json
+from pathlib import Path
 
 import pymupdf as fitz
-from openpyxl import Workbook
 
-from .documents import ingest
-from .store import DEFAULT_PROMPT, TOOLS, db, dump, new_session, setup
+from .documents import count_folder_files, delete_doc, ingest
+from .store import DEFAULT_PROMPT, TOOLS, cleanup_orphan_files, db, dump, new_session, setup
 
 OLD = "Il termine di preavviso è fissato in 30 giorni."
 NEW = "Il termine di preavviso è fissato in 60 giorni."
@@ -268,6 +267,80 @@ def _seed_standard_templates(con):
     )
 
 
+def _cleanup_legacy_retrieval(con):
+    name = "cleanup-legacy-retrieval-v1"
+    if con.execute("SELECT 1 FROM demo_seeds WHERE name=?", (name,)).fetchone():
+        return
+    con.execute("UPDATE chunks SET vector = NULL WHERE vector IS NOT NULL")
+
+    keep_ids: set[int] = set()
+    for row in con.execute("SELECT selected FROM sessions").fetchall():
+        try:
+            keep_ids.update(int(x) for x in json.loads(row["selected"]))
+        except (TypeError, ValueError):
+            pass
+    for row in con.execute("SELECT result FROM turns").fetchall():
+        try:
+            res = json.loads(row["result"])
+        except (TypeError, ValueError):
+            continue
+        for src in res.get("sources") or []:
+            if isinstance(src, dict) and isinstance(src.get("doc"), int):
+                keep_ids.add(src["doc"])
+
+    orphan_files = []
+    for row in con.execute("SELECT id FROM docs WHERE folder_id IS NOT NULL").fetchall():
+        if row["id"] not in keep_ids:
+            fname = delete_doc(con, row["id"])
+            if fname:
+                orphan_files.append(fname)
+    if orphan_files:
+        cleanup_orphan_files(con, orphan_files)
+
+    for folder in con.execute("SELECT id, path, recursive FROM matter_folders").fetchall():
+        p = Path(folder["path"])
+        if p.exists() and p.is_dir():
+            try:
+                supported_count, _, _ = count_folder_files(p, bool(folder["recursive"]))
+                con.execute(
+                    "UPDATE matter_folders SET file_count=? WHERE id=?",
+                    (supported_count, folder["id"]),
+                )
+            except OSError:
+                pass
+    con.execute("INSERT INTO demo_seeds(name) VALUES(?)", (name,))
+
+
+def _migrate_default_level(con):
+    name = "default-level-low-v1"
+    if con.execute("SELECT 1 FROM demo_seeds WHERE name=?", (name,)).fetchone():
+        return
+    latest = con.execute("SELECT id, value FROM configs ORDER BY id DESC LIMIT 1").fetchone()
+    if latest:
+        try:
+            cfg = json.loads(latest["value"])
+        except (TypeError, ValueError):
+            cfg = None
+        if isinstance(cfg, dict) and cfg.get("level") == "high":
+            cfg["level"] = "low"
+            con.execute("UPDATE configs SET value=? WHERE id=?", (dump(cfg), latest["id"]))
+    con.execute("UPDATE sessions SET level='low' WHERE level='high'")
+    con.execute("INSERT INTO demo_seeds(name) VALUES(?)", (name,))
+
+
+def _cleanup_mismatched_tavily_key(con):
+    name = "cleanup-mismatched-tavily-key-v1"
+    if con.execute("SELECT 1 FROM demo_seeds WHERE name=?", (name,)).fetchone():
+        return
+    tav = con.execute("SELECT value FROM secrets WHERE name='tavily_api_key'").fetchone()
+    gem = con.execute("SELECT value FROM secrets WHERE name='gemini_api_key'").fetchone()
+    tav_val = (tav["value"] or "").strip() if tav else ""
+    gem_val = (gem["value"] or "").strip() if gem else ""
+    if tav_val and (tav_val.startswith(("AIza", "AQ.")) or (gem_val and tav_val == gem_val)):
+        con.execute("DELETE FROM secrets WHERE name='tavily_api_key'")
+    con.execute("INSERT INTO demo_seeds(name) VALUES(?)", (name,))
+
+
 def initialize():
     with db() as con:
         setup(con)
@@ -275,14 +348,16 @@ def initialize():
         already_initialized = con.execute("SELECT 1 FROM configs LIMIT 1").fetchone()
         if already_initialized:
             _seed_standard_templates(con)
+            _cleanup_legacy_retrieval(con)
+            _migrate_default_level(con)
+            _cleanup_mismatched_tavily_key(con)
             return
         cfg = {
             "version": 1,
             "prompt": DEFAULT_PROMPT,
             "model": "gemini-4-hydrogen",
-            "level": "high",
+            "level": "low",
             "tools": list(TOOLS),
-            "semantic": True,
         }
         con.execute("INSERT INTO configs VALUES(1,?)", (dump(cfg),))
         _seed_standard_templates(con)
@@ -351,14 +426,6 @@ def initialize():
                 ],
             ),
         )
-        book = Workbook()
-        sheet = book.active
-        sheet.title = "Prezzi"
-        sheet.append(["Articolo", "Prezzo EUR"])
-        sheet.append(["Kit Orione", 1250])
-        out = io.BytesIO()
-        book.save(out)
-        ingest(con, 1, "Listino.xlsx", out.getvalue())
         sid = new_session(con, 1, "Revisione del preavviso", [old, new])
         sources = []
         for doc, quote in [(old, OLD), (new, NEW)]:
@@ -394,4 +461,13 @@ def initialize():
                 "Quale termine di preavviso devo comunicare al cliente?",
                 dump(result),
             ),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO demo_seeds(name) VALUES('cleanup-legacy-retrieval-v1')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO demo_seeds(name) VALUES('default-level-low-v1')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO demo_seeds(name) VALUES('cleanup-mismatched-tavily-key-v1')"
         )

@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Select from "@radix-ui/react-select";
 import { AlertTriangle, Check, ChevronDown, X } from "lucide-react";
@@ -66,15 +66,24 @@ export function Picker({
 
 export function Modal({
   title,
+  description,
   children,
   onClose,
   wide = false,
+  sheet = false,
+  className = "",
+  icon,
 }: {
   title: string;
+  description?: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  sheet?: boolean;
+  className?: string;
+  icon?: ReactNode;
 }) {
+  const [opener] = useState(() => document.activeElement);
   return (
     <Dialog.Root
       open
@@ -83,21 +92,43 @@ export function Modal({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="shade" />
-        <Dialog.Content
-          className={"modal " + (wide ? "wide" : "")}
-          aria-describedby={undefined}
-        >
-          <header>
-            <Dialog.Title>{title}</Dialog.Title>
-            <Dialog.Close asChild>
-              <button className="icon-btn" aria-label="Chiudi">
-                <X size={19} />
-              </button>
-            </Dialog.Close>
-          </header>
-          <div className="modal-body">{children}</div>
-        </Dialog.Content>
+        <div className="dialog-layer">
+          <Dialog.Overlay className="shade" />
+          <Dialog.Content
+            className={`modal${wide ? " wide" : ""}${sheet ? " sheet" : ""} ${className}`.trim()}
+            {...(!description && { "aria-describedby": undefined })}
+            onOpenAutoFocus={(event) => {
+              const field = (event.target as HTMLElement).querySelector<HTMLElement>("[data-dialog-focus]");
+              if (field) { event.preventDefault(); field.focus(); }
+            }}
+            onEscapeKeyDown={(event) => {
+              if ((event.target as HTMLElement | null)?.closest(".session-inline-input, .title-inline-input")) {
+                event.preventDefault();
+              }
+            }}
+            onCloseAutoFocus={(e) => {
+              e.preventDefault();
+              const active = document.activeElement;
+              if (opener instanceof HTMLElement && opener.isConnected &&
+                  (!active || active === document.body)) {
+                opener.focus();
+              }
+            }}
+          >
+            <header>
+              <div>
+                <Dialog.Title>{icon && <span className="dialog-glyph" aria-hidden="true">{icon}</span>}{title}</Dialog.Title>
+                {description && <Dialog.Description className="modal-description">{description}</Dialog.Description>}
+              </div>
+              <Dialog.Close asChild>
+                <button className="icon-btn" aria-label="Chiudi">
+                  <X size={19} />
+                </button>
+              </Dialog.Close>
+            </header>
+            <div className="modal-body">{children}</div>
+          </Dialog.Content>
+        </div>
       </Dialog.Portal>
     </Dialog.Root>
   );
@@ -146,7 +177,7 @@ export function Brand({ dark = false }: { dark?: boolean }) {
       </span>
       <span className="brand-copy">
         <span className="brand-name">indice</span>
-        <small className="brand-sub">LEGAL WORKSPACE</small>
+        <small className="brand-sub">Studio legale</small>
       </span>
     </span>
   );

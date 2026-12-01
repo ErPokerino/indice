@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowUp,
   AudioLines,
-  BarChart3,
+  BookOpenCheck,
   BookOpen,
-  Check,
   ChevronRight,
   ChevronsUpDown,
   FileCheck2,
@@ -16,18 +15,22 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  Globe2,
   Image as ImageIcon,
   Menu,
   MessageSquare,
+  Mic,
   PanelRight,
   PanelRightClose,
+  Pencil,
   Plus,
   RefreshCw,
   Scale,
-  Search,
   Settings as Gear,
   SlidersHorizontal,
+  Square,
   SquarePen,
+  StickyNote,
   Table2,
   Trash2,
   X,
@@ -36,12 +39,16 @@ import {
   api,
   err,
   fmt,
+  nonceFor,
+  streamReply,
+  type ArchiveDestination,
   type Config,
-  type Doc,
   type Meter,
   type Session,
   type Source,
   type Studio,
+  type StreamPhase,
+  type DetachedDoc,
   type Template,
   type Turn,
 } from "./types";
@@ -50,12 +57,17 @@ import {
   DocumentModels,
   FoldersPanel,
   Practices,
-  SearchPanel,
   Settings,
+  type SettingsTab,
   UploadPanel,
 } from "./Panels";
 import { Reader } from "./Reader";
-import { Conversation } from "./Conversation";
+import { Conversation, StreamingTurn, strategyLabel } from "./Conversation";
+import { useDictation, useReplyVoice, VoicePanel } from "./Voice";
+import { InlineTitleInput } from "./WorkspaceEditors";
+import type { DraftValue } from "./DocumentWorkspace";
+import { useTheme } from "./Theme";
+import { GUIDE_STORAGE_KEY, WorkspaceGuide } from "./WorkspaceHelp";
 import "./styles.css";
 
 type Panel =
@@ -64,20 +76,29 @@ type Panel =
   | "practices"
   | "folders"
   | "upload"
-  | "search"
   | "voice"
+  | "guide"
+  | "document"
   | "context"
   | "nav"
   | "sources"
+  | "source-unavailable"
+  | "response"
   | "details"
   | null;
 
-const OUTPUT_MODES = {
-  auto: "Auto",
-  table: "Tabella",
-  chart: "Grafico",
-  document: "Documento",
-};
+const MIN_INSPECTOR_WIDTH = 310;
+const MAX_INSPECTOR_WIDTH = 620;
+function watchViewport(update: () => void) {
+  window.addEventListener("resize", update);
+  return () => window.removeEventListener("resize", update);
+}
+const viewport = () => window.innerWidth;
+const DocumentWorkspace = lazy(() => import("./DocumentWorkspace").then((module) => ({ default: module.DocumentWorkspace })));
+
+function canSaveDraft(value: DraftValue) {
+  return Boolean(value.title.trim() && value.content.trim() && value.content.length <= 300000);
+}
 
 function fileExtBadge(name: string) {
   const ext = name.split(".").pop()?.toLowerCase() || "";
@@ -92,53 +113,119 @@ function fileExtBadge(name: string) {
 }
 
 function App() {
+  const { theme, setTheme } = useTheme();
   const [studio, setStudio] = useState<Studio | null>(null),
     [s, setSession] = useState<Session | null>(null),
     [panel, setPanel] = useState<Panel>(null);
+  const [guideSeen, setGuideSeen] = useState(() => localStorage.getItem(GUIDE_STORAGE_KEY) === "1");
+  const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
+  const [editingTitleId, setEditingTitleId] = useState<number | null>(null);
+  const [documentId, setDocumentId] = useState<number | null>(null);
+  const [draftDocked, setDraftDocked] = useState(false);
+  const [draftContext, setDraftContext] = useState<number | null>(null);
+  const draftBuffers = useRef(new Map<number, { initial: DraftValue; current: DraftValue }>());
   const [text, setText] = useState(""),
-    [scope, setScope] = useState(false),
     [tpl, setTpl] = useState<Template | null>(null),
     [keepTpl, setKeepTpl] = useState(true),
     [showFields, setShowFields] = useState(false),
     [fieldValues, setFieldValues] = useState<Record<string, string>>({}),
-    [outputMode, setOutputMode] = useState<
-      "auto" | "table" | "chart" | "document"
-    >("auto"),
+    [settingsTab, setSettingsTab] = useState<SettingsTab>("Assistente"),
+    [inspectFolderId, setInspectFolderId] = useState<number | null>(null),
     [file, setFile] = useState<number | null>(null),
     [source, setSource] = useState<Source | null>(null);
-  const [tab, setTab] = useState<"selected" | "all" | "folders">("selected"),
+  const [tab, setTab] = useState<"selected" | "retrieval">("selected"),
     [docFilter, setDocFilter] = useState(""),
+    [editingDocNoteId, setEditingDocNoteId] = useState<number | null>(null),
+    [docNoteDraft, setDocNoteDraft] = useState(""),
+    [editingFolderNoteId, setEditingFolderNoteId] = useState<number | null>(null),
+    [folderNoteDraft, setFolderNoteDraft] = useState(""),
+    [savingNote, setSavingNote] = useState(false),
+    [mobileReading, setMobileReading] = useState(false),
     [inspectorOpen, setInspectorOpen] = useState(true),
     [inspectorWidth, setInspectorWidth] = useState(400),
+    [draftWidth, setDraftWidth] = useState(510),
     [meter, setMeter] = useState<Meter | null>(null),
     [meterError, setMeterError] = useState(""),
     [busy, setBusy] = useState(false),
-    [editing, setEditing] = useState(false),
+    [streaming, setStreaming] = useState<number | null>(null),
+    [preview, setPreview] = useState<{ session: number; question: string; text: string; phase: StreamPhase } | null>(null),
+    [interrupted, setInterrupted] = useState<"" | "restored" | "kept">(""),
+    [editing, setEditing] = useState(true),
     [error, setError] = useState(""),
     [detail, setDetail] = useState<Turn | null>(null),
     [version, setVersion] = useState<Config | null>(null),
+    [versionError, setVersionError] = useState(""),
     [deleteSessionTarget, setDeleteSessionTarget] = useState<{
       id: number;
       title: string;
     } | null>(null),
-    [deleteDocTarget, setDeleteDocTarget] = useState<Doc | null>(null),
+    [deleteDocTarget, setDeleteDocTarget] = useState<DetachedDoc | null>(null),
     [newMatterName, setNewMatterName] = useState("");
   const rail = useRef<HTMLDivElement>(null),
     draft = useRef<HTMLTextAreaElement>(null),
     active = useRef(0),
-    nonce = useRef(""),
+    streamRequest = useRef<AbortController | null>(null),
+    followStream = useRef(true),
     errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewing = useRef<number | null>(null);
+  // block: azioni che scrivono. editing: navigazione, consentita anche mentre Gemini risponde.
   const block = busy || editing;
+  const viewportWidth = useSyncExternalStore(watchViewport, viewport);
+  const compactSources = viewportWidth <= 1050;
+  const documentTurn = s?.turns.find((turn) => turn.id === documentId && turn.document) ?? s?.turns.filter((turn) => turn.document).at(-1);
+  const draftInChat = s?.turns.find((turn) => turn.id === draftContext)?.document;
+  const showDraft = Boolean(draftDocked && documentTurn?.document && !compactSources);
+  const minPaneWidth = showDraft ? 390 : MIN_INSPECTOR_WIDTH;
+  const sidebarWidth = viewportWidth <= 1200 ? 220 : 248;
+  const maxPaneWidth = showDraft
+    ? Math.max(minPaneWidth, Math.min(700, Math.floor(viewportWidth * 0.46), viewportWidth - sidebarWidth - 6 - 420))
+    : Math.max(minPaneWidth, Math.min(MAX_INSPECTOR_WIDTH, Math.floor(viewportWidth * 0.36)));
+  const fitPaneWidth = (width: number) => Math.max(minPaneWidth, Math.min(maxPaneWidth, width));
+  const visiblePaneWidth = fitPaneWidth(showDraft ? draftWidth : inspectorWidth);
+  const setPaneWidth = showDraft ? setDraftWidth : setInspectorWidth;
+  const voice = useReplyVoice(s?.id, report);
+  const dictation = useDictation(s?.id, appendDictation, report);
+
+  useEffect(() => {
+    viewing.current = s?.id ?? null;
+  }, [s?.id]);
+
+  useEffect(() => () => streamRequest.current?.abort(), []);
+
+  useEffect(() => {
+    function protectDrafts(event: BeforeUnloadEvent) {
+      if (!draftBuffers.current.size) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", protectDrafts);
+    return () => window.removeEventListener("beforeunload", protectDrafts);
+  }, []);
 
   function report(e: unknown) {
-    setError(err(e));
+    setError(typeof e === "string" ? e : err(e));
     if (errorTimer.current) clearTimeout(errorTimer.current);
     errorTimer.current = setTimeout(() => setError(""), 14000);
+  }
+
+  function appendDictation(value: string) {
+    setText((previous) => (previous.trim() ? previous.trimEnd() + " " + value : value));
+    setInterrupted("");
+    requestAnimationFrame(() => draft.current?.focus());
   }
 
   async function refresh() {
     const st = await api<Studio>("/studio");
     setStudio(st);
+    setTpl((cur) => {
+      if (!cur) return null;
+      const match = st.templates.find((t) => t.id === cur.id) ?? null;
+      if (!match) {
+        setFieldValues({});
+        setShowFields(false);
+      }
+      return match;
+    });
     return st;
   }
 
@@ -149,23 +236,39 @@ function App() {
       const next = await api<Session>("/sessions/" + id);
       if (ticket !== active.current) return;
       localStorage.setItem("indice.session", String(id));
-      setSession(next);
+      setSession((current) =>
+        current && current.id === next.id && current.revision > next.revision ? current : next,
+      );
       setText("");
-      setScope(false);
       setTpl(null);
       setFieldValues({});
       setShowFields(false);
-      setOutputMode("auto");
       setError("");
+      setInterrupted("");
       setMeter(null);
       setTab("selected");
+      setDocFilter("");
+      setMobileReading(false);
+      setDocumentId(null);
+      setDraftDocked(false);
+      setDraftContext(null);
+      setEditingHeaderTitle(false);
+      setEditingTitleId(null);
       setPanel(null);
-      nonce.current = "";
-      const cited = next.turns.at(-1)?.sources.at(-1) || null;
-      setFile(cited?.doc || next.selected[0] || null);
+      const readable = [...next.docs, ...(next.retrievalDocs || [])];
+      const cited = next.turns.at(-1)?.sources.filter(
+        (item) => readable.some((d) => d.id === item.doc),
+      ).at(-1) ?? null;
+      const previous = next.docs.find(
+        (d) => next.selected.includes(d.id),
+      );
+      setFile(cited?.doc || previous?.id || null);
       setSource(cited);
+      if (cited && cited.doc < 0) setTab("retrieval");
       requestAnimationFrame(() => {
-        if (rail.current) rail.current.scrollTop = rail.current.scrollHeight;
+        if (rail.current) {
+          rail.current.scrollTop = next.turns.length ? rail.current.scrollHeight : 0;
+        }
       });
     } finally {
       if (ticket === active.current) setEditing(false);
@@ -173,14 +276,25 @@ function App() {
   }
 
   async function reloadCurrentSession() {
+    const ticket = active.current;
     const st = await refresh();
     if (s && st.sessions.some((x) => x.id === s.id)) {
       const next = await api<Session>("/sessions/" + s.id);
-      setSession(next);
+      if (ticket === active.current) {
+        setSession(next);
+        const readable = [...next.docs, ...(next.retrievalDocs || [])];
+        if (file && !readable.some((d) => d.id === file)) {
+          setFile(null);
+          setSource(null);
+          setMobileReading(false);
+        }
+      }
     }
   }
 
   async function boot() {
+    setEditing(true);
+    setError("");
     try {
       const st = await refresh();
       if (!st.sessions.length) {
@@ -193,35 +307,51 @@ function App() {
       );
     } catch (e) {
       report(e);
+    } finally {
+      setEditing(false);
     }
   }
 
   useEffect(() => {
     void boot();
+    return () => streamRequest.current?.abort();
   }, []);
 
   useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (studio?.settings.tools.includes("search") && s) {
-          setPanel((prev) => (prev === "search" ? null : "search"));
-        }
-      }
+    if (studio && !editing && (s || studio.sessions.length === 0) && !guideSeen && !panel) setPanel("guide");
+  }, [studio, editing, s, guideSeen, panel]);
+
+  function dismissGuide() {
+    localStorage.setItem(GUIDE_STORAGE_KEY, "1");
+    setGuideSeen(true);
+    setPanel(null);
+  }
+
+  useEffect(() => {
+    if (!compactSources && panel === "document") {
+      setDraftDocked(true);
+      setPanel(null);
+    } else if (compactSources && draftDocked) {
+      setDraftDocked(false);
+      if (!panel) setPanel("document");
     }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [studio?.settings.tools, s?.id]);
+  }, [compactSources, panel, draftDocked]);
 
   useEffect(() => {
     const el = draft.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = Math.min(200, Math.max(40, el.scrollHeight)) + "px";
-  }, [text]);
+  }, [text, busy]);
 
   useEffect(() => {
-    if (!s) return;
+    if (preview && followStream.current && rail.current) {
+      rail.current.scrollTop = rail.current.scrollHeight;
+    }
+  }, [preview]);
+
+  useEffect(() => {
+    if (!s || busy) return;
     const ctrl = new AbortController();
     setMeter(null);
     setMeterError("");
@@ -232,10 +362,9 @@ function App() {
           "POST",
           {
             question: text,
-            archive: scope,
             template: tpl?.id,
             field_values: fieldValues,
-            output_mode: outputMode,
+            draft_context: draftForChat(),
           },
           ctrl.signal,
         )
@@ -254,41 +383,73 @@ function App() {
     s?.id,
     s?.revision,
     text,
-    scope,
     tpl?.id,
-    outputMode,
+    fieldValues,
+    draftContext,
+    busy,
     studio?.settings.version,
     studio?.templates,
   ]);
 
+  const hasPendingFolder = Boolean(
+    s?.folders?.some(
+      (f) => f.enabled && f.exists && (f.indexStatus === "idle" || f.indexStatus === "indexing"),
+    ),
+  );
   useEffect(() => {
-    nonce.current = "";
-  }, [s?.revision, text, scope, tpl?.id, outputMode]);
+    if (!s || !hasPendingFolder || busy) return;
+    const timer = setInterval(() => {
+      void api<Session>("/sessions/" + s.id)
+        .then((next) => setSession((cur) => (cur?.id === next.id ? next : cur)))
+        .catch(() => undefined);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [s?.id, hasPendingFolder, busy]);
+
+  useEffect(() => {
+    if (panel !== "details" || !detail) return;
+    const controller = new AbortController();
+    setVersion(null);
+    setVersionError("");
+    void api<Config>("/config/" + detail.configVersion, "GET", undefined, controller.signal)
+      .then((config) => {
+        if (!controller.signal.aborted) setVersion(config);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setVersionError(err(e));
+      });
+    return () => controller.abort();
+  }, [panel, detail]);
 
   function startResize(e: React.PointerEvent<HTMLDivElement>) {
     e.preventDefault();
+    e.currentTarget.focus();
+    e.currentTarget.setPointerCapture(e.pointerId);
     const startX = e.clientX;
-    const startW = inspectorWidth;
+    const startW = visiblePaneWidth;
     function move(ev: PointerEvent) {
-      const next = Math.min(620, Math.max(310, startW + (startX - ev.clientX)));
-      setInspectorWidth(next);
+      if (ev.pointerId === e.pointerId) {
+        setPaneWidth(fitPaneWidth(startW + startX - ev.clientX));
+      }
     }
     function up() {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
     }
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   }
 
-  if (!studio) {
+  if (!studio || (!s && studio.sessions.length > 0)) {
     return (
       <main className="loading">
         <Brand />
         {error ? (
           <>
             <p role="alert">{error}</p>
-            <button onClick={() => void boot()}>Riprova</button>
+            <button className="outline" onClick={() => void boot()}>Riprova</button>
           </>
         ) : (
           <p>Apertura dello studio…</p>
@@ -319,10 +480,9 @@ function App() {
     return (
       <main className="empty-workspace">
         <Brand />
-        <h1>Nessuna pratica aperta</h1>
+        <h1>Crea la prima pratica</h1>
         <p className="muted">
-          Crea una nuova pratica per archiviare documenti, collegare cartelle di
-          retrieval e generare atti legali.
+          Riunisci i documenti e le conversazioni di un fascicolo.
         </p>
         <form
           className="create-form inline-create"
@@ -332,6 +492,7 @@ function App() {
           }}
         >
           <input
+            aria-label="Nome della pratica"
             placeholder="Nome della nuova pratica"
             value={newMatterName}
             onChange={(e) => setNewMatterName(e.target.value)}
@@ -343,10 +504,16 @@ function App() {
           </button>
         </form>
         <div className="empty-links">
+          <button type="button" className="outline" onClick={() => setPanel("guide")}>
+            <BookOpenCheck size={15} /> Guida rapida
+          </button>
           <button
             type="button"
             className="outline"
-            onClick={() => setPanel("settings")}
+            onClick={() => {
+              setSettingsTab("Assistente");
+              setPanel("settings");
+            }}
           >
             <Gear size={15} />
             Configurazione e chiave API
@@ -361,9 +528,13 @@ function App() {
           </button>
         </div>
         {error && <p role="alert">{error}</p>}
+        {panel === "guide" && <WorkspaceGuide close={dismissGuide} />}
         {panel === "settings" && (
           <Settings
             studio={st}
+            theme={theme}
+            onThemeChange={setTheme}
+            initialTab={settingsTab}
             done={refreshThenVoid}
             close={() => setPanel(null)}
           />
@@ -373,7 +544,6 @@ function App() {
             studio={st}
             refresh={refreshThenVoid}
             close={() => setPanel(null)}
-            useTemplate={() => setPanel(null)}
           />
         )}
       </main>
@@ -381,22 +551,27 @@ function App() {
   }
 
   const session = s;
+  // La risposta in corso appartiene a una conversazione precisa.
+  const generatingHere = busy && streaming === session.id;
+  const generatingElsewhere = busy && !generatingHere;
+  const streamingTitle = st.sessions.find((item) => item.id === streaming)?.title ?? "";
   const matter = st.matters.find((m) => m.id === session.matter) || {
     id: session.matter,
     name: "Pratica",
   };
-  const doc = session.docs.find((d) => d.id === file);
+  const allReadableDocs = [...session.docs, ...(session.retrievalDocs || [])];
+  const doc = allReadableDocs.find((d) => d.id === file);
   const folders = session.folders || [];
-  const activeFoldersCount = folders.filter((f) => f.enabled).length;
-  const qFilter = docFilter.trim().toLowerCase();
-  const docs = (
-    tab === "all"
-      ? session.docs
-      : session.docs.filter((d) => session.selected.includes(d.id))
-  ).filter(
+  const webToolOn = st.settings.tools.includes("web");
+  const retrievalToolOn = st.settings.tools.includes("retrieval");
+  const selectedDocs = session.docs.filter((d) => session.selected.includes(d.id));
+  const detachedDocs = session.detachedDocs ?? [];
+  const qFilter = selectedDocs.length > 5 ? docFilter.trim().toLowerCase() : "";
+  const docs = selectedDocs.filter(
     (d) =>
       !qFilter ||
       d.name.toLowerCase().includes(qFilter) ||
+      (d.relPath || "").toLowerCase().includes(qFilter) ||
       (d.folderLabel || "").toLowerCase().includes(qFilter),
   );
   const tplFields = tpl
@@ -412,21 +587,74 @@ function App() {
         : pct.toLocaleString("it-IT", { maximumFractionDigits: 1 })) + "%"
     : "…";
 
+  const responsePreferences = (
+    <>
+      <Picker
+        label="Modello Gemini"
+        value={session.model}
+        options={st.models}
+        onChange={(model) => void update({ model }).catch(report)}
+        disabled={block}
+      />
+      <Picker
+        label="Livello di pensiero"
+        value={session.level}
+        options={st.levels}
+        onChange={(level) => void update({ level }).catch(report)}
+        disabled={block}
+      />
+    </>
+  );
+
   function openSource(x: Source) {
     setSource({ ...x });
+    if (!allReadableDocs.some((d) => d.id === x.doc)) {
+      setFile(null);
+      setPanel("source-unavailable");
+      return;
+    }
     setFile(x.doc);
-    setTab(session.selected.includes(x.doc) ? "selected" : "all");
-    if (window.matchMedia("(max-width: 1050px)").matches) {
+    setDocFilter("");
+    setTab(x.doc < 0 ? "retrieval" : "selected");
+    if (compactSources) {
+      setMobileReading(true);
       setPanel("sources");
     } else {
+      setDraftDocked(false);
       setInspectorOpen(true);
       setPanel(null);
     }
   }
 
-  function chooseDoc(d: Doc) {
+  function chooseDoc(d: { id: number }) {
     setFile(d.id);
     setSource(null);
+    setMobileReading(true);
+  }
+
+  function openSettings(initial: SettingsTab = "Assistente") {
+    setSettingsTab(initial);
+    setPanel("settings");
+  }
+
+  async function toggleTool(toolId: "web" | "retrieval") {
+    if (block) return;
+    if (toolId === "web" && !st.webSearch.configured) {
+      openSettings("Integrazioni");
+      return;
+    }
+    setEditing(true);
+    try {
+      const nextTools = st.settings.tools.includes(toolId)
+        ? st.settings.tools.filter((t) => t !== toolId)
+        : [...st.settings.tools, toolId];
+      await api<Config>("/config", "PUT", { ...st.settings, tools: nextTools });
+      await refresh();
+    } catch (e) {
+      report(e);
+    } finally {
+      setEditing(false);
+    }
   }
 
   async function update(
@@ -443,6 +671,37 @@ function App() {
         ...patch,
       });
       setSession(next);
+    } catch (e) {
+      throw await recoverRevisionConflict(e);
+    } finally {
+      setEditing(false);
+    }
+  }
+
+  async function recoverRevisionConflict(e: unknown) {
+    if (!err(e).startsWith("La sessione è cambiata")) return e;
+    try {
+      await reloadCurrentSession();
+      return new Error("La conversazione è stata aggiornata. Riprova.");
+    } catch {
+      return e;
+    }
+  }
+
+  async function attachDoc(id: number) {
+    if (block) return;
+    await update({ selected: [...session.selected, id] });
+  }
+
+  async function deleteDocForever(doc: DetachedDoc) {
+    if (block) return;
+    setEditing(true);
+    try {
+      await api(`/docs/${doc.id}`, "DELETE");
+      setDeleteDocTarget(null);
+      await reloadCurrentSession();
+    } catch (e) {
+      report(e);
     } finally {
       setEditing(false);
     }
@@ -484,26 +743,9 @@ function App() {
       );
       setDeleteSessionTarget(null);
       await refresh();
-      if (
-        deleteSessionTarget.id === session.id ||
-        !st.sessions.some((x) => x.id === session.id)
-      ) {
+      if (deleteSessionTarget.id === session.id) {
         await load(r.nextSession);
       }
-    } catch (e) {
-      report(e);
-    } finally {
-      setEditing(false);
-    }
-  }
-
-  async function confirmDeleteDoc() {
-    if (!deleteDocTarget) return;
-    setEditing(true);
-    try {
-      await api(`/docs/${deleteDocTarget.id}`, "DELETE");
-      setDeleteDocTarget(null);
-      await reloadCurrentSession();
     } catch (e) {
       report(e);
     } finally {
@@ -521,7 +763,11 @@ function App() {
         { name: "Nuova conversazione" },
       );
       await activate(r.id);
-      setTimeout(() => draft.current?.focus(), 100);
+      setTimeout(() => {
+        if (!document.activeElement?.closest(".chat-title-row, .session-row, [role='dialog']")) {
+          draft.current?.focus();
+        }
+      }, 100);
     } catch (e) {
       report(e);
     } finally {
@@ -530,52 +776,100 @@ function App() {
   }
 
   async function send() {
-    if (block || !text.trim() || pct > 100) return;
+    if (block || streamRequest.current || !text.trim()) return;
+    const draftInput = draftForChat();
+    if (draftInput && !canSaveDraft(draftInput)) {
+      report("Completa il titolo e il testo della bozza o rimuovila dal messaggio.");
+      return;
+    }
+    const question = text;
+    const origin = session.id;
+    const controller = new AbortController();
+    streamRequest.current = controller;
+    followStream.current = true;
     setBusy(true);
+    setStreaming(origin);
     setError("");
-    const token = nonce.current || crypto.randomUUID();
-    nonce.current = token;
+    setInterrupted("");
+    setPreview({ session: origin, question: question.trim(), text: "", phase: "preparing" });
+    setText("");
+    const token = nonceFor({
+      question,
+      template: tpl?.id ?? null,
+      fields: fieldValues,
+      draft: draftInput ?? null,
+      turns: session.turns.length,
+      revision: session.revision,
+    });
     try {
-      const next = await api<Session>(
-        "/sessions/" + session.id + "/send",
-        "POST",
+      const next = await streamReply(
+        session.id,
         {
-          question: text,
-          archive: scope,
+          question,
           template: tpl?.id,
           field_values: fieldValues,
-          output_mode: outputMode,
+          draft_context: draftInput,
           nonce: token,
           revision: session.revision,
         },
+        (event) => {
+          setPreview((current) => {
+            if (!current) return current;
+            if (event.event === "delta") return { ...current, text: current.text + event.value };
+            return { ...current, phase: event.value, text: event.value === "retrying" ? "" : current.text };
+          });
+        },
+        controller.signal,
       );
-      setSession(next);
-      setText("");
-      setScope(false);
+      setPreview(null);
+      if (viewing.current !== origin) {
+        // L'utente sta guardando un'altra conversazione: il turno e' salvato, qui aggiorno solo l'elenco.
+        await refresh();
+        return;
+      }
+      setSession((current) =>
+        current && current.id === next.id && current.revision > next.revision ? current : next,
+      );
       if (!keepTpl) {
         setTpl(null);
         setFieldValues({});
         setShowFields(false);
       }
-      setOutputMode("auto");
+      setDraftContext(null);
+      const generated = next.turns.at(-1);
+      if (generated?.document) {
+        setDocumentId(generated.id);
+        if (!compactSources) setDraftDocked(true);
+      }
       const first = next.turns.at(-1)?.sources[0];
       if (first) {
         setSource(first);
         setFile(first.doc);
-        setTab(next.selected.includes(first.doc) ? "selected" : "all");
+        setDocFilter("");
+        setTab(first.doc < 0 ? "retrieval" : "selected");
       }
-      await refresh();
-      requestAnimationFrame(() => {
-        rail.current?.scrollTo({
-          top: rail.current.scrollHeight,
-          behavior: "smooth",
-        });
-        draft.current?.focus();
-      });
+      // L'elenco conversazioni si aggiorna in sottofondo: il compositore torna subito libero.
+      void refresh().catch(report);
     } catch (e) {
-      report(e);
+      if (viewing.current === origin) {
+        // Se nel frattempo ha scritto il messaggio successivo, non glielo sovrascrivo.
+        const typedAhead = (draft.current?.value ?? "").trim().length > 0;
+        if (!typedAhead) setText(question);
+        if (controller.signal.aborted) setInterrupted(typedAhead ? "kept" : "restored");
+        else report(await recoverRevisionConflict(e));
+      }
     } finally {
+      streamRequest.current = null;
+      setPreview(null);
       setBusy(false);
+      setStreaming(null);
+      requestAnimationFrame(() => {
+        if (viewing.current !== origin) return;
+        if (followStream.current && rail.current) {
+          rail.current.scrollTop = rail.current.scrollHeight;
+        }
+        if (!document.activeElement?.closest('[role="dialog"]')) draft.current?.focus();
+      });
     }
   }
 
@@ -583,12 +877,10 @@ function App() {
     setDetail(t);
     setVersion(null);
     setPanel("details");
-    void api<Config>("/config/" + t.configVersion)
-      .then(setVersion)
-      .catch(report);
   }
 
   function handleRefineDocument(turn: Turn) {
+    setDraftContext(turn.id);
     const targetTpl =
       (turn.template && st.templates.find((x) => x.id === turn.template?.id)) ||
       (turn.document?.templateName &&
@@ -601,7 +893,87 @@ function App() {
     setText(
       (prev) => prev || "Aggiorna la bozza del documento con queste indicazioni: ",
     );
-    draft.current?.focus();
+    if (compactSources) setPanel(null);
+    else openDocument(turn);
+    requestAnimationFrame(() => draft.current?.focus());
+  }
+
+  function draftForChat() {
+    if (draftContext === null || !draftInChat) return undefined;
+    const value = draftBuffers.current.get(draftContext)?.current ?? draftInChat;
+    return { turn_id: draftContext, title: value.title.trim(), content: value.content };
+  }
+
+  function applyTemplate(t: Template) {
+    setTpl(t);
+    setKeepTpl(true);
+    setFieldValues({});
+    setShowFields(false);
+    setPanel(null);
+    setText((prev) => prev || `Prepara "${t.name}" con queste indicazioni: `);
+    requestAnimationFrame(() => draft.current?.focus());
+  }
+
+  function selectConversation(id: number) {
+    if (editing) return;
+    if (id === session.id) {
+      if (panel === "nav") setPanel(null);
+      return;
+    }
+    void load(id).catch(report);
+  }
+
+  async function renameConversation(id: number, previousTitle: string, name: string) {
+    const target = await api<Session>(`/sessions/${id}`);
+    if (target.title !== previousTitle) {
+      updateChatTitle(target);
+      throw new Error("Il titolo della conversazione è cambiato. Riprova.");
+    }
+    updateChatTitle(await api<Session>(`/sessions/${target.id}/title`, "PATCH", { name, revision: target.revision }));
+  }
+
+  function updateChatTitle(next: Session) {
+    setSession((current) => current?.id === next.id && current.revision <= next.revision ? next : current);
+    setStudio((previous) => previous && {
+      ...previous,
+      sessions: previous.sessions.map((item) => item.id === next.id ? { ...item, title: next.title } : item),
+    });
+  }
+
+  function openDocument(turn: Turn) {
+    if (!turn.document) return;
+    setDocumentId(turn.id);
+    if (compactSources) setPanel("document");
+    else setDraftDocked(true);
+  }
+
+  function rememberDraft(turnId: number, initial: DraftValue, current: DraftValue) {
+    const baseline = draftBuffers.current.get(turnId)?.initial ?? initial;
+    if (current.title === baseline.title && current.content === baseline.content) draftBuffers.current.delete(turnId);
+    else draftBuffers.current.set(turnId, { initial: baseline, current });
+  }
+
+  async function saveDocument(turnId: number, value: DraftValue, archive?: ArchiveDestination) {
+    if (block || !canSaveDraft(value)) throw new Error("Verifica il titolo e il testo della bozza.");
+    const buffer = draftBuffers.current.get(turnId);
+    setEditing(true);
+    try {
+      const current = await api<Session>(`/sessions/${session.id}`);
+      const saved = current.turns.find((turn) => turn.id === turnId)?.document;
+      if (!saved) throw new Error("Bozza non trovata nella conversazione.");
+      const baseline = buffer?.initial ?? session.turns.find((turn) => turn.id === turnId)?.document;
+      if (baseline && (saved.title !== baseline.title || saved.content !== baseline.content) &&
+          !(archive && saved.archived?.request === archive.request)) {
+        throw new Error("La bozza è stata aggiornata in un’altra scheda. Copia le modifiche locali prima di ricaricare.");
+      }
+      const next = await api<Session>(`/sessions/${session.id}/turns/${turnId}/document`, "PATCH", { ...value, revision: current.revision, archive });
+      setSession(next);
+      if (archive) void refresh().catch(report);
+      draftBuffers.current.delete(turnId);
+      return next.turns.find((turn) => turn.id === turnId)!.document!;
+    } finally {
+      setEditing(false);
+    }
   }
 
   const nav = (
@@ -628,9 +1000,6 @@ function App() {
         >
           <FolderOpen />
           Pratiche
-          <span className="nav-count" aria-hidden="true">
-            {st.matters.length}
-          </span>
         </button>
         <button
           type="button"
@@ -639,22 +1008,17 @@ function App() {
         >
           <FileStack />
           Modelli di documenti
-          <span className="nav-count" aria-hidden="true">
-            {st.templates.length}
-          </span>
         </button>
         <button
           type="button"
           disabled={block}
-          onClick={() => setPanel("folders")}
+          onClick={() => {
+            setInspectFolderId(null);
+            setPanel("folders");
+          }}
         >
           <FolderSearch />
-          Cartelle retrieval
-          {folders.length > 0 && (
-            <span className="nav-count active-count" aria-hidden="true">
-              {activeFoldersCount}
-            </span>
-          )}
+          Retrieval
         </button>
       </nav>
 
@@ -669,7 +1033,7 @@ function App() {
           <span>{matter.name}</span>
           <ChevronsUpDown size={14} />
         </button>
-        <div className="session-list">
+        <nav className="session-list" aria-label="Conversazioni della pratica">
           {st.sessions
             .filter((i) => i.matter === session.matter)
             .map((i) => (
@@ -679,18 +1043,46 @@ function App() {
                   "session-row " + (i.id === session.id ? "active" : "")
                 }
               >
+                {editingTitleId === i.id ? (
+                  <InlineTitleInput
+                    title={i.title}
+                    className="session-inline-input"
+                    save={(name) => renameConversation(i.id, i.title, name)}
+                    cancel={() => setEditingTitleId(null)}
+                    onError={report}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    disabled={editing}
+                    aria-current={i.id === session.id ? "page" : undefined}
+                    className="session-link"
+                    title={i.title}
+                    onClick={() => selectConversation(i.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "F2" && !block) {
+                        event.preventDefault();
+                        setEditingTitleId(i.id);
+                      }
+                    }}
+                  >
+                    <MessageSquare size={14} />
+                    <span className="session-label">{i.title}</span>
+                  </button>
+                )}
                 <button
                   type="button"
+                  className="session-action session-edit"
+                  aria-label={"Rinomina conversazione " + i.title}
+                  title="Rinomina conversazione"
                   disabled={block}
-                  className={i.id === session.id ? "active" : ""}
-                  onClick={() => void load(i.id).catch(report)}
+                  onClick={() => setEditingTitleId(i.id)}
                 >
-                  <MessageSquare size={14} />
-                  <span>{i.title}</span>
+                  <Pencil size={13} />
                 </button>
                 <button
                   type="button"
-                  className="icon-btn session-del"
+                  className="session-action session-del"
                   aria-label={"Elimina conversazione " + i.title}
                   title="Elimina conversazione"
                   disabled={block}
@@ -700,31 +1092,27 @@ function App() {
                 </button>
               </div>
             ))}
-        </div>
+        </nav>
       </section>
 
       <div className="nav-bottom">
+        <button type="button" disabled={editing} onClick={() => setPanel("guide")}>
+          <BookOpenCheck size={16} /> Guida rapida
+        </button>
         <button
           type="button"
-          disabled={block}
-          onClick={() => setPanel("settings")}
+          disabled={editing}
+          onClick={() => openSettings("Assistente")}
         >
           <Gear size={16} />
           Configurazione
         </button>
-        <button
-          type="button"
-          className={"connection connection-btn " + (st.online ? "online" : "offline")}
-          onClick={() => setPanel("settings")}
-          title="Gestisci chiave API Gemini"
-        >
+        <div className={"connection " + (st.online ? "online" : "offline")}>
           <i className={st.online ? "connected" : ""} />
           <span>
-            {st.online
-              ? "Gemini attivo"
-              : "Modalità locale · Imposta API key"}
+            {st.online ? "Gemini configurato" : "Modalità locale"}
           </span>
-        </button>
+        </div>
       </div>
     </>
   );
@@ -733,16 +1121,19 @@ function App() {
     <>
       <div className="inspector-heading">
         <div>
-          <h2>Scrivania fonti</h2>
+          <h2>Fonti</h2>
           <small className="inspector-sub">
-            {session.selected.length} nel contesto · {session.docs.length} nel fascicolo
+            {selectedDocs.length} nel contesto · {folders.length} {folders.length === 1 ? "cartella" : "cartelle"} retrieval
           </small>
         </div>
         <div className="inline-actions">
           <IconButton
-            label="Cartelle di retrieval"
+            label="Area Retrieval"
             disabled={block}
-            onClick={() => setPanel("folders")}
+            onClick={() => {
+              setInspectFolderId(null);
+              setPanel("folders");
+            }}
           >
             <FolderSearch />
           </IconButton>
@@ -763,28 +1154,30 @@ function App() {
           className={tab === "selected" ? "on" : ""}
           onClick={() => setTab("selected")}
         >
-          Nel contesto <span>{session.selected.length}</span>
+          Contesto <span>{selectedDocs.length}</span>
         </button>
         <button
           type="button"
-          aria-pressed={tab === "all"}
-          className={tab === "all" ? "on" : ""}
-          onClick={() => setTab("all")}
+          aria-pressed={tab === "retrieval"}
+          className={tab === "retrieval" ? "on" : ""}
+          onClick={() => setTab("retrieval")}
         >
-          Fascicolo <span>{session.docs.length}</span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === "folders"}
-          className={tab === "folders" ? "on" : ""}
-          onClick={() => setTab("folders")}
-        >
-          Cartelle <span>{folders.length}</span>
+          Retrieval <span>{folders.length}</span>
         </button>
       </div>
 
-      {tab === "folders" ? (
+      {tab === "retrieval" ? (
         <div className="inspector-folders">
+          <div className="retrieval-banner">
+            <span className={"status-pill " + (retrievalToolOn ? "risk-low" : "risk-mid")}>
+              {retrievalToolOn ? "Strumento attivo" : "Disattivato"}
+            </span>
+            <small>
+              {retrievalToolOn
+                ? "Retrieval agentico attivo · consultazione progressiva locale"
+                : "Attiva Retrieval per consultare le cartelle collegate"}
+            </small>
+          </div>
           {folders.map((f) => (
             <div className="mini-folder-card" key={f.id}>
               <div className="mini-folder-top">
@@ -792,48 +1185,148 @@ function App() {
                 <strong>{f.label}</strong>
                 <span
                   className={
-                    "status-pill " + (f.enabled ? "risk-low" : "risk-mid")
+                    "status-pill " +
+                    (!f.exists || f.indexStatus === "error"
+                      ? "risk-high"
+                      : !f.enabled || f.indexStatus === "indexing" || f.indexStatus === "idle"
+                        ? "risk-mid"
+                        : "risk-low")
                   }
                 >
-                  {f.enabled ? "Attiva" : "Pausa"}
+                  {!f.exists
+                    ? "Assente"
+                    : !f.enabled
+                      ? "Pausa"
+                      : f.indexStatus === "ready"
+                        ? "Pronta"
+                        : f.indexStatus === "error"
+                          ? "Errore"
+                          : "Indicizzazione…"}
                 </span>
               </div>
-              <small className="folder-path mono-path">{f.path}</small>
+              <button
+                type="button"
+                className="folder-path folder-path-btn mono-path"
+                disabled={block || !f.exists}
+                title={f.exists ? "Clicca per aprire il percorso e vedere i file" : "Cartella non trovata"}
+                onClick={() => {
+                  setInspectFolderId(f.id);
+                  setPanel("folders");
+                }}
+              >
+                <FolderOpen size={11} />
+                <span>{f.path}</span>
+              </button>
+              {editingFolderNoteId === f.id ? (
+                <div className="source-note-editor">
+                  <textarea
+                    rows={2}
+                    maxLength={1000}
+                    aria-label={"Descrizione per cartella " + f.label}
+                    placeholder="Spiega all'assistente cosa contiene questa cartella e quando consultarla…"
+                    value={folderNoteDraft}
+                    disabled={savingNote || block}
+                    onChange={(e) => setFolderNoteDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setEditingFolderNoteId(null);
+                      } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void saveFolderNote(f.id);
+                      }
+                    }}
+                  />
+                  <div className="source-note-actions">
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      disabled={savingNote}
+                      onClick={() => setEditingFolderNoteId(null)}
+                    >
+                      Annulla
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-btn primary-mini"
+                      disabled={savingNote || block}
+                      onClick={() => void saveFolderNote(f.id)}
+                    >
+                      {savingNote ? "Salvataggio…" : "Salva"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                f.note && (
+                  <button
+                    type="button"
+                    className="source-note-preview"
+                    disabled={block}
+                    title="Clicca per modificare la nota"
+                    onClick={() => {
+                      setEditingFolderNoteId(f.id);
+                      setFolderNoteDraft(f.note || "");
+                    }}
+                  >
+                    <StickyNote size={11} />
+                    <span>{f.note}</span>
+                  </button>
+                )
+              )}
               <div className="mini-folder-foot">
-                <span>{f.fileCount} file</span>
-                <button
-                  type="button"
-                  className="text-btn"
-                  onClick={() =>
-                    void api(
-                      `/matters/${session.matter}/folders/${f.id}/sync`,
-                      "POST",
-                    )
-                      .then(reloadCurrentSession)
-                      .catch(report)
-                  }
-                >
-                  <RefreshCw size={11} /> Aggiorna
-                </button>
+                <span>
+                  {f.fileCount} file rilevati
+                  {f.indexStatus === "ready" && (f.indexedPages ?? 0) > 0
+                    ? ` · ${f.indexedPages} pagg.`
+                    : ""}
+                </span>
+                <div className="inline-actions">
+                  <button
+                    type="button"
+                    className="text-btn"
+                    aria-label={"Nota per cartella " + f.label}
+                    disabled={block}
+                    onClick={() => {
+                      if (editingFolderNoteId === f.id) {
+                        setEditingFolderNoteId(null);
+                      } else {
+                        setEditingFolderNoteId(f.id);
+                        setFolderNoteDraft(f.note || "");
+                      }
+                    }}
+                  >
+                    <StickyNote size={11} /> Nota
+                  </button>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    disabled={block}
+                    onClick={() => void syncFromInspector(f.id)}
+                  >
+                    <RefreshCw size={11} /> Aggiorna
+                  </button>
+                </div>
               </div>
             </div>
           ))}
           <button
             type="button"
             className="outline full-width"
-            onClick={() => setPanel("folders")}
+            onClick={() => {
+              setInspectFolderId(null);
+              setPanel("folders");
+            }}
           >
             <FolderPlus size={14} />
-            Gestisci cartelle di retrieval
+            Gestisci cartelle Retrieval
           </button>
         </div>
       ) : (
         <>
-          {session.docs.length > 5 && (
+          {selectedDocs.length > 5 && (
             <input
               aria-label="Filtra documenti"
               className="doc-filter-input"
-              placeholder="Filtra per nome o cartella…"
+              placeholder="Filtra per nome…"
               value={docFilter}
               onChange={(e) => setDocFilter(e.target.value)}
             />
@@ -842,137 +1335,270 @@ function App() {
             {docs.map((d) => {
               const badge = fileExtBadge(d.name);
               const Icon = badge.icon;
+              const editingThisDoc = editingDocNoteId === d.id;
               return (
                 <div
                   className={
-                    "file-row " +
-                    (file === d.id ? "picked " : "") +
-                    (d.folderEnabled === false ? "folder-paused" : "")
+                    "file-row " + (file === d.id ? "picked" : "")
                   }
                   key={d.id}
                 >
-                  <button
-                    type="button"
-                    onClick={() => chooseDoc(d)}
-                    title={"Leggi " + (d.relPath || d.name)}
-                  >
-                    <span className={"file-ext-badge " + badge.cls}>
-                      <Icon size={12} />
-                      {badge.label}
-                    </span>
-                    <div className="file-name-wrap">
-                      <span>{d.name}</span>
-                      <small className="file-folder-tag">
-                        {d.folderLabel
-                          ? d.folderLabel
-                          : d.pages > 1
-                            ? `${d.pages} pagine`
-                            : "Documento"}
-                      </small>
-                    </div>
-                  </button>
-                  {!d.folderId && (
+                  <div className="file-row-main">
                     <button
                       type="button"
-                      className="icon-btn file-del"
-                      aria-label={"Elimina documento " + d.name}
-                      title="Elimina documento"
-                      disabled={block}
-                      onClick={() => setDeleteDocTarget(d)}
+                      aria-pressed={file === d.id}
+                      onClick={() => chooseDoc(d)}
+                      title={"Leggi " + (d.relPath || d.name)}
                     >
-                      <Trash2 size={12} />
+                      <span className={"file-ext-badge " + badge.cls}>
+                        <Icon size={12} />
+                        {badge.label}
+                      </span>
+                      <div className="file-name-wrap">
+                        <span>{d.folderId ? d.name.split("/").at(-1) : d.name}</span>
+                        <small className="file-folder-tag">
+                          {d.pages > 1 ? `${d.pages} pagine` : "Documento"}
+                        </small>
+                      </div>
                     </button>
+                    <button
+                      type="button"
+                      className={"icon-btn file-note-btn" + (d.note ? " has-note" : "")}
+                      aria-label={"Nota per " + d.name}
+                      title={d.note ? "Modifica nota per l'assistente" : "Aggiungi nota per l'assistente"}
+                      disabled={block}
+                      onClick={() => {
+                        if (editingThisDoc) {
+                          setEditingDocNoteId(null);
+                        } else {
+                          setEditingDocNoteId(d.id);
+                          setDocNoteDraft(d.note || "");
+                        }
+                      }}
+                    >
+                      <StickyNote size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn file-remove"
+                      aria-label={"Rimuovi dal contesto " + d.name}
+                      title="Rimuovi dal contesto"
+                      disabled={block}
+                      onClick={() => void toggleDoc(d.id).catch(report)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  {editingThisDoc ? (
+                    <div className="source-note-editor">
+                      <textarea
+                        rows={2}
+                        maxLength={1000}
+                        aria-label={"Descrizione per " + d.name}
+                        placeholder="Aggiungi contesto per l'assistente (es. versione firmata, ruolo del file)…"
+                        value={docNoteDraft}
+                        disabled={savingNote || block}
+                        onChange={(e) => setDocNoteDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setEditingDocNoteId(null);
+                          } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void saveDocNote(d.id);
+                          }
+                        }}
+                      />
+                      <div className="source-note-actions">
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          disabled={savingNote}
+                          onClick={() => setEditingDocNoteId(null)}
+                        >
+                          Annulla
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn primary-mini"
+                          disabled={savingNote || block}
+                          onClick={() => void saveDocNote(d.id)}
+                        >
+                          {savingNote ? "Salvataggio…" : "Salva"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    d.note && (
+                      <button
+                        type="button"
+                        className="source-note-preview"
+                        disabled={block}
+                        title="Clicca per modificare la nota"
+                        onClick={() => {
+                          setEditingDocNoteId(d.id);
+                          setDocNoteDraft(d.note || "");
+                        }}
+                      >
+                        <StickyNote size={11} />
+                        <span>{d.note}</span>
+                      </button>
+                    )
                   )}
-                  <button
-                    type="button"
-                    className={
-                      "file-check " +
-                      (session.selected.includes(d.id) ? "checked" : "")
-                    }
-                    role="checkbox"
-                    aria-checked={session.selected.includes(d.id)}
-                    aria-label={
-                      (session.selected.includes(d.id)
-                        ? "Rimuovi dal contesto "
-                        : "Aggiungi al contesto ") + d.name
-                    }
-                    disabled={block}
-                    onClick={() => void toggleDoc(d.id).catch(report)}
-                  >
-                    {session.selected.includes(d.id) ? (
-                      <Check size={12} />
-                    ) : (
-                      <Plus size={12} />
-                    )}
-                  </button>
                 </div>
               );
             })}
+            {detachedDocs.length > 0 && (
+              <details className="detached-docs">
+                <summary>
+                  Nella pratica, fuori dal contesto ({detachedDocs.length})
+                </summary>
+                <p className="muted compact">
+                  Non vengono inviati all&apos;assistente. Puoi rimetterli nel contesto o
+                  eliminarli dalla pratica.
+                </p>
+                {detachedDocs.map((d) => (
+                  <div className="detached-row" key={d.id}>
+                    <FileText size={14} />
+                    <span className="detached-name" title={d.name}>
+                      {d.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      disabled={block}
+                      onClick={() => void attachDoc(d.id).catch(report)}
+                    >
+                      <Plus size={12} /> Nel contesto
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={"Elimina dalla pratica " + d.name}
+                      title="Elimina dalla pratica"
+                      disabled={block}
+                      onClick={() => setDeleteDocTarget(d)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </details>
+            )}
             {!docs.length && (
               <p className="muted compact">
-                {tab === "all"
-                  ? "Il fascicolo è vuoto."
+                {qFilter
+                  ? "Nessun documento corrispondente."
                   : "Nessun documento nel contesto."}{" "}
                 <button
                   type="button"
                   className="text-btn"
                   onClick={() =>
-                    session.docs.length ? setTab("all") : setPanel("upload")
+                    qFilter ? setDocFilter("") : setPanel("upload")
                   }
                 >
-                  {session.docs.length
-                    ? "Scegli dal fascicolo"
-                    : "Carica un file"}
+                  {qFilter ? "Azzera filtro" : "Carica un file"}
                 </button>
               </p>
             )}
           </div>
         </>
       )}
-
-      {doc && (
-        <div className="reader-zone">
-          <div className="reader-label">
-            <span>
-              <BookOpen size={14} />
-              {doc.name}
-            </span>
-            {source && <small className="cited-pill">Fonte citata</small>}
-          </div>
-          <div className="reader-stage">
-            <Reader key={doc.id} doc={doc} source={source} />
-          </div>
-        </div>
-      )}
-      <div className="inspector-bottom">
-        <button
-          type="button"
-          disabled={!st.settings.tools.includes("search") || block}
-          onClick={() => setPanel("search")}
-        >
-          <Search size={16} />
-          Cerca nel fascicolo
-          <ChevronRight size={15} />
-        </button>
-      </div>
     </>
   );
 
-  const gridStyle = inspectorOpen
-    ? ({ "--inspector-w": inspectorWidth + "px" } as React.CSSProperties)
-    : undefined;
+  async function saveDocNote(docId: number) {
+    if (block || savingNote) return;
+    setSavingNote(true);
+    try {
+      await api(`/docs/${docId}`, "PATCH", { note: docNoteDraft });
+      await reloadCurrentSession();
+      setEditingDocNoteId(null);
+    } catch (e) {
+      report(e);
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
+  async function saveFolderNote(folderId: number) {
+    if (block || savingNote) return;
+    setSavingNote(true);
+    try {
+      await api(`/matters/${session.matter}/folders/${folderId}`, "PUT", {
+        note: folderNoteDraft,
+      });
+      await reloadCurrentSession();
+      setEditingFolderNoteId(null);
+    } catch (e) {
+      report(e);
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
+  async function syncFromInspector(id: number) {
+    if (block) return;
+    setEditing(true);
+    try {
+      const { sync } = await api<{ sync: { limited: boolean } }>(
+        `/matters/${session.matter}/folders/${id}/sync`, "POST",
+      );
+      await reloadCurrentSession();
+      if (sync.limited) {
+        report("Sincronizzazione parziale: limite di scansione raggiunto.");
+      }
+    } catch (e) {
+      report(e);
+    } finally {
+      setEditing(false);
+    }
+  }
+
+  const reader = doc && (
+    <div className="reader-zone">
+      <div className="reader-label">
+        <span>
+          <BookOpen size={14} />
+          <strong title={doc.name}>{doc.name}</strong>
+        </span>
+        {source && <small className="cited-pill">Fonte citata</small>}
+      </div>
+      <div className="reader-stage">
+        <Reader key={doc.id} doc={doc} source={source} />
+      </div>
+    </div>
+  );
+
+  const hasRightPane = !compactSources && (showDraft || (inspectorOpen && panel !== "sources"));
+  const gridStyle = { "--inspector-w": visiblePaneWidth + "px" } as React.CSSProperties;
+  const documentWorkspace = documentTurn?.document && (
+    <Suspense fallback={<p className="document-loading">Apertura bozza…</p>}>
+      <DocumentWorkspace
+        key={documentTurn.id}
+        document={documentTurn.document}
+        initial={draftBuffers.current.get(documentTurn.id)?.current ?? documentTurn.document}
+        change={(value) => rememberDraft(documentTurn.id, documentTurn.document!, value)}
+        save={(value, archive) => saveDocument(documentTurn.id, value, archive)}
+        folders={folders}
+        matterName={matter.name}
+        refine={() => handleRefineDocument(documentTurn)}
+        blocked={block}
+        focused={draftContext === documentTurn.id}
+      />
+    </Suspense>
+  );
 
   return (
     <div
       className={
-        "workspace " + (inspectorOpen ? "" : "inspector-collapsed")
+        `workspace${hasRightPane ? "" : " inspector-collapsed"}${showDraft ? " with-draft" : ""}`
       }
       style={gridStyle}
     >
       <a className="skip" href="#messaggio">
         Vai al messaggio
       </a>
-      <aside className="sidebar">{nav}</aside>
+      <aside className="sidebar" aria-label="Studio">{nav}</aside>
       <main className="chat-pane">
         <header className="chat-header">
           <div className="header-top-row">
@@ -981,6 +1607,7 @@ function App() {
                 type="button"
                 className="mobile-nav icon-btn"
                 aria-label="Apri navigazione"
+                aria-haspopup="dialog"
                 onClick={() => setPanel("nav")}
               >
                 <Menu />
@@ -999,104 +1626,149 @@ function App() {
               <button
                 type="button"
                 className="kpi-pill desktop-only"
-                onClick={() => setPanel("folders")}
-                title="Gestisci cartelle di retrieval"
-              >
-                <FolderSearch size={13} />
-                {activeFoldersCount} cartelle
-              </button>
-              <button
-                type="button"
-                className="kpi-pill desktop-only"
-                disabled={!st.settings.tools.includes("search") || block}
-                onClick={() => setPanel("search")}
-                title="Cerca nel fascicolo (Ctrl+K)"
-              >
-                <Search size={13} />
-                Cerca <kbd>Ctrl+K</kbd>
-              </button>
-              <button
-                type="button"
-                className="kpi-pill desktop-only"
-                onClick={() => setInspectorOpen(!inspectorOpen)}
+                onClick={() => {
+                  if (showDraft) {
+                    setDraftDocked(false);
+                    setInspectorOpen(true);
+                  } else setInspectorOpen((open) => !open);
+                }}
                 aria-label={
-                  inspectorOpen ? "Nascondi fonti" : "Mostra fonti"
+                  inspectorOpen && !showDraft ? "Nascondi fonti" : "Mostra fonti"
                 }
+                aria-expanded={inspectorOpen && !showDraft}
               >
-                {inspectorOpen ? (
+                {inspectorOpen && !showDraft ? (
                   <PanelRightClose size={14} />
                 ) : (
                   <PanelRight size={14} />
                 )}
-                Fonti ({session.selected.length})
+                Fonti
               </button>
+              {documentTurn?.document && (
+                <button type="button" className="kpi-pill draft-toggle" aria-expanded={showDraft || panel === "document"}
+                  onClick={() => { if (showDraft) setDraftDocked(false); else openDocument(documentTurn); }}>
+                  <FileText size={15} /> Bozza
+                </button>
+              )}
               <button
                 type="button"
                 className="mobile-sources"
-                onClick={() => setPanel("sources")}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setMobileReading(false);
+                  setPanel("sources");
+                }}
               >
                 <PanelRight size={16} />
                 Fonti
               </button>
             </div>
           </div>
-          <h1>{session.title}</h1>
+          <div className="chat-title-row">
+            {editingHeaderTitle ? (
+              <InlineTitleInput
+                title={session.title}
+                className="title-inline-input"
+                save={(name) => renameConversation(session.id, session.title, name)}
+                cancel={() => setEditingHeaderTitle(false)}
+                onError={report}
+              />
+            ) : (
+              <>
+                <h1>
+                  <button
+                    type="button"
+                    className="title-inline-btn"
+                    disabled={block}
+                    title="Clicca per modificare il titolo"
+                    onClick={() => setEditingHeaderTitle(true)}
+                  >
+                    {session.title}
+                  </button>
+                </h1>
+                <IconButton
+                  label="Rinomina conversazione"
+                  disabled={block}
+                  onClick={() => setEditingHeaderTitle(true)}
+                >
+                  <Pencil />
+                </IconButton>
+              </>
+            )}
+          </div>
         </header>
 
-        <div className="transcript" ref={rail} aria-label="Conversazione">
+        <div
+          className="transcript"
+          ref={rail}
+          aria-label="Conversazione"
+          onScroll={(e) => {
+            const { scrollHeight, clientHeight, scrollTop } = e.currentTarget;
+            followStream.current = scrollHeight - clientHeight - scrollTop < 80;
+          }}
+        >
           {session.turns.map((t) => (
             <Conversation
               key={t.id}
               turn={t}
-              activeSourceId={source?.id}
+              activeSource={source}
               onSource={openSource}
               details={() => details(t)}
+              onPlay={voice.play}
+              playing={voice.playing === t.id}
               onRefineDocument={handleRefineDocument}
+              onOpenDocument={openDocument}
+              documentDocked={showDraft && documentTurn?.id === t.id}
             />
           ))}
-          {!session.turns.length && (
+          {!session.turns.length && !preview && (
             <div className="empty-chat">
               <div className="launchpad-hero">
                 <span className="empty-symbol">
                   <Scale size={24} />
                 </span>
                 <div>
-                  <h2>Pratica: {matter.name}</h2>
+                  <h2>Da dove vuoi iniziare?</h2>
                   <p>
-                    {session.docs.length} documenti nel fascicolo ·{" "}
-                    {st.templates.length} modelli legali pronti ·{" "}
-                    {activeFoldersCount} cartelle collegate
+                    {selectedDocs.length
+                      ? "Fai una domanda sui tuoi file, consulta le cartelle collegate o compila un documento."
+                      : "Carica i file nel contesto, collega cartelle Retrieval o compila un modello."}
                   </p>
                 </div>
               </div>
+              {selectedDocs.length === 0 && (
+                <button
+                  type="button"
+                  className="outline launchpad-upload"
+                  disabled={block}
+                  onClick={() => setPanel("upload")}
+                >
+                  <FilePlus2 size={16} /> Carica i primi documenti
+                </button>
+              )}
               <div className="launchpad-grid">
                 <button
                   type="button"
                   className="launchpad-card"
+                  disabled={block || !selectedDocs.length}
                   onClick={() => {
-                    setText(
-                      "Qual è il termine di preavviso previsto dal contratto?",
-                    );
+                    setText("Riassumi i punti principali dei documenti nel contesto evidenziando i dettagli chiave.");
                     draft.current?.focus();
                   }}
                 >
                   <span className="lp-icon lp-blue">
-                    <Search size={16} />
+                    <MessageSquare size={16} />
                   </span>
-                  <strong>Verifica clausole e termini</strong>
-                  <small>
-                    Interroga i documenti selezionati con citazioni puntuali su
-                    pagina e paragrafo.
-                  </small>
+                  <strong>Analizza e sintetizza</strong>
+                  <small>Fai domande sui file nel contesto con citazioni cliccabili.</small>
                 </button>
                 <button
                   type="button"
                   className="launchpad-card"
+                  disabled={block || !selectedDocs.length}
                   onClick={() => {
-                    setScope(true);
-                    setOutputMode("table");
                     setText(
-                      "Cerca nel fascicolo e crea una tabella comparativa tra Contratto, Addendum e Listino.",
+                      "Confronta i documenti nel contesto e riassumi i punti principali in una tabella.",
                     );
                     draft.current?.focus();
                   }}
@@ -1104,61 +1776,68 @@ function App() {
                   <span className="lp-icon lp-emerald">
                     <Table2 size={16} />
                   </span>
-                  <strong>Matrice tabellare fascicolo</strong>
-                  <small>
-                    Confronta più documenti in una griglia ordinabile ed
-                    esportabile in CSV.
-                  </small>
+                  <strong>Confronta o estrai dati</strong>
+                  <small>Organizza confronti, elenchi o dati chiave in tabelle e grafici.</small>
                 </button>
                 <button
                   type="button"
                   className="launchpad-card"
+                  disabled={block}
                   onClick={() => {
-                    setScope(true);
-                    setOutputMode("chart");
-                    setText(
-                      "Cerca nel fascicolo il preavviso e mostra un grafico comparativo dei giorni.",
-                    );
-                    draft.current?.focus();
+                    if (!folders.length && !webToolOn) {
+                      setInspectFolderId(null);
+                      setPanel("folders");
+                    } else {
+                      setText("Cerca nelle fonti disponibili informazioni su ");
+                      draft.current?.focus();
+                    }
                   }}
                 >
                   <span className="lp-icon lp-amber">
-                    <BarChart3 size={16} />
+                    <FolderSearch size={16} />
                   </span>
-                  <strong>Grafici e timeline scadenze</strong>
-                  <small>
-                    Estrae valori numerici, penali e decorrenze temporali in
-                    grafici SVG.
-                  </small>
+                  <strong>Cerca in archivio o sul web</strong>
+                  <small>Esplora le cartelle collegate in Retrieval o verifica fonti online.</small>
                 </button>
                 <button
                   type="button"
                   className="launchpad-card"
+                  disabled={block}
                   onClick={() => setPanel("models")}
                 >
                   <span className="lp-icon lp-indigo">
                     <FileCheck2 size={16} />
                   </span>
-                  <strong>Redigi atto da modello</strong>
-                  <small>
-                    Scegli Diffida, Parere, NDA o Nota al cliente e compila in
-                    chat con export DOCX.
-                  </small>
+                  <strong>Compila un modello</strong>
+                  <small>Genera bozze da esportare in Word, PDF o direttamente sul PDF originale.</small>
                 </button>
               </div>
             </div>
           )}
-          {busy && (
-            <div className="working" role="status">
-              <span />
-              {st.online
-                ? "L'orchestratore sta consultando le fonti…"
-                : "Ricerca multi-strategia e sintesi locale…"}
-            </div>
+          {preview?.session === session.id && (
+            <StreamingTurn question={preview.question} text={preview.text} phase={preview.phase} />
           )}
         </div>
 
         <div className="compose-area">
+          {draftInChat && (
+            <div className="draft-context-chip" title={draftInChat.title}>
+              <FileText size={14} /> Bozza nel contesto
+              <button type="button" aria-label="Rimuovi bozza dal contesto" title="Rimuovi bozza dal contesto" disabled={block} onClick={() => setDraftContext(null)}><X size={14} /></button>
+            </div>
+          )}
+          {interrupted && (
+            <p className="compose-notice" role="status">
+              {interrupted === "restored"
+                ? "Risposta interrotta. La domanda è tornata nel campo del messaggio."
+                : "Risposta interrotta. Il messaggio che stavi scrivendo è rimasto nel campo."}
+            </p>
+          )}
+          {generatingElsewhere && (
+            <p className="compose-notice" role="status">
+              Risposta in corso{streamingTitle ? ` in «${streamingTitle}»` : ""}. Attendi la fine per scrivere qui.
+            </p>
+          )}
           {error && (
             <div className="error-box" role="alert">
               {error}
@@ -1237,21 +1916,6 @@ function App() {
             </div>
           )}
 
-          {(scope || outputMode !== "auto") && (
-            <div className="attached-flags">
-              {scope && (
-                <button type="button" onClick={() => setScope(false)}>
-                  Ricerca nel fascicolo <X size={12} />
-                </button>
-              )}
-              {outputMode !== "auto" && (
-                <button type="button" onClick={() => setOutputMode("auto")}>
-                  Resa: {OUTPUT_MODES[outputMode]} <X size={12} />
-                </button>
-              )}
-            </div>
-          )}
-
           <form
             className="composer"
             onSubmit={(e) => {
@@ -1263,14 +1927,20 @@ function App() {
               id="messaggio"
               ref={draft}
               aria-label="Messaggio"
+              aria-busy={generatingHere}
               placeholder={
                 tpl
                   ? `Fornisci indicazioni per compilare "${tpl.name}" (es. Destinatario: ..., Oggetto: ...)…`
-                  : "Fai una domanda sui documenti, chiedi una tabella, un grafico o un confronto…"
+                  : generatingHere
+                    ? "Puoi già scrivere il messaggio successivo…"
+                    : "Scrivi una domanda sui documenti…"
               }
               value={text}
-              disabled={block}
-              onChange={(e) => setText(e.target.value)}
+              disabled={editing}
+              onChange={(e) => {
+                setText(e.target.value);
+                setInterrupted("");
+              }}
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&
@@ -1297,112 +1967,202 @@ function App() {
               >
                 <FileStack />
               </IconButton>
-              <span className="tiny-rule" />
-              <Picker
-                label="Formato risposta"
-                value={outputMode}
-                options={OUTPUT_MODES}
-                onChange={(v) =>
-                  setOutputMode(v as "auto" | "table" | "chart" | "document")
-                }
-                disabled={block}
-              />
-              <Picker
-                label="Modello Gemini"
-                value={session.model}
-                options={st.models}
-                onChange={(model) => void update({ model }).catch(report)}
-                disabled={block}
-              />
-              <Picker
-                label="Livello di pensiero"
-                value={session.level}
-                options={st.levels}
-                onChange={(level) => void update({ level }).catch(report)}
-                disabled={block}
-              />
-              <div className="grow" />
-              <IconButton
-                label="Modalità vocale · anteprima"
-                onClick={() => setPanel("voice")}
-              >
-                <AudioLines />
-              </IconButton>
-              <button
-                className="send"
-                aria-label="Invia messaggio"
-                disabled={block || !text.trim() || pct > 100}
-              >
-                <ArrowUp size={18} />
-              </button>
+              <div className="compose-options">
+                <div className="compose-preferences">{responsePreferences}</div>
+                <IconButton
+                  className="mobile-preferences"
+                  label="Parametri assistente"
+                  aria-haspopup="dialog"
+                  disabled={block}
+                  onClick={() => setPanel("response")}
+                >
+                  <SlidersHorizontal />
+                </IconButton>
+              </div>
+              <div className="compose-submit">
+                {dictation.supported && st.online && (
+                  <IconButton
+                    label={dictation.state === "recording" ? "Ferma dettatura" : "Dettatura vocale"}
+                    className={dictation.state === "recording" ? "dictating" : ""}
+                    aria-pressed={dictation.state === "recording"}
+                    disabled={editing || dictation.state === "sending"}
+                    onClick={dictation.toggle}
+                  >
+                    {dictation.state === "recording" ? <Square size={14} fill="currentColor" /> : <Mic />}
+                  </IconButton>
+                )}
+                <IconButton
+                  label="Modalità vocale"
+                  disabled={block}
+                  onClick={() => {
+                    voice.stop();
+                    setPanel("voice");
+                  }}
+                >
+                  <AudioLines />
+                </IconButton>
+                {generatingHere ? (
+                  <button
+                    key="stop"
+                    type="button"
+                    className="send stop-response"
+                    aria-label="Interrompi risposta"
+                    title="Interrompi risposta"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      streamRequest.current?.abort();
+                    }}
+                  >
+                    <Square size={14} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button key="send" type="submit" className="send" aria-label="Invia messaggio" disabled={block || !text.trim()}>
+                    <ArrowUp size={18} />
+                  </button>
+                )}
+              </div>
             </div>
           </form>
 
           <div className="composer-footer">
-            <div className="footer-left">
-              <button
-                type="button"
-                className="context-btn"
-                title="Dettaglio del contesto"
-                onClick={() => setPanel("context")}
-              >
-                <span className="ctx-bar" aria-hidden="true">
-                  <span
-                    style={{ width: Math.min(100, Math.max(2, pct)) + "%" }}
-                  />
-                </span>
-                Contesto {meterError ? "indisponibile" : percent}
-                {meter?.estimated && <small>stima</small>}
-              </button>
-              <button
-                type="button"
-                className="folder-pill-btn"
-                onClick={() => setPanel("folders")}
-              >
-                <FolderSearch size={12} />
-                Cartelle: {activeFoldersCount}
-              </button>
-            </div>
             <button
               type="button"
-              className={"archive-toggle " + (scope ? "on" : "")}
-              disabled={block || !st.settings.tools.includes("search")}
-              aria-pressed={scope}
-              onClick={() => setScope(!scope)}
+              className="context-btn"
+              title="Dettaglio del contesto"
+              onClick={() => setPanel("context")}
             >
-              <Search size={13} />
-              {scope ? "Fascicolo incluso" : "Includi fascicolo"}
+              <span className="ctx-bar" aria-hidden="true">
+                <span style={{ width: Math.min(100, Math.max(2, pct)) + "%" }} />
+              </span>
+              Contesto {meterError ? "indisponibile" : percent}
+              {meter?.estimated && <small>stima</small>}
             </button>
+            <div className="retrieval-controls">
+              <span className="tools-scope desktop-only" aria-hidden="true">
+                Strumenti globali
+              </span>
+              <button
+                type="button"
+                className={"archive-toggle " + (webToolOn && st.webSearch.configured ? "on" : "")}
+                aria-label="Strumento Ricerca web, impostazione globale per tutte le pratiche"
+                aria-pressed={webToolOn && st.webSearch.configured}
+                title={
+                  (!st.webSearch.configured
+                    ? "Configura Gemini o Tavily per abilitare la ricerca web"
+                    : webToolOn
+                      ? st.webSearch.provider === "tavily"
+                        ? "Ricerca web attiva: l'orchestratore cerca su Tavily quando serve"
+                        : "Ricerca web attiva: l'orchestratore cerca con Google Search (Gemini) quando serve"
+                      : "Ricerca web disattivata") +
+                  " · Vale per tutte le pratiche e conversazioni"
+                }
+                disabled={block}
+                onClick={() => void toggleTool("web")}
+              >
+                <Globe2 size={14} />
+                Web
+              </button>
+              <button
+                type="button"
+                className={"archive-toggle " + (retrievalToolOn ? "on" : "")}
+                aria-label="Strumento Retrieval, impostazione globale per tutte le pratiche"
+                aria-pressed={retrievalToolOn}
+                title={
+                  (retrievalToolOn
+                    ? "Strumento Retrieval attivo: l'agente esplora le cartelle collegate quando serve"
+                    : "Strumento Retrieval disattivato") +
+                  " · Vale per tutte le pratiche e conversazioni"
+                }
+                disabled={block}
+                onClick={() => void toggleTool("retrieval")}
+              >
+                <FolderSearch size={14} />
+                Retrieval
+              </button>
+            </div>
           </div>
         </div>
       </main>
 
-      {inspectorOpen && (
+      {hasRightPane && (
         <>
           <div
             className="resizer"
             role="separator"
+            tabIndex={0}
             aria-orientation="vertical"
-            aria-label="Ridimensiona pannello fonti"
+            aria-label={showDraft ? "Ridimensiona pannello bozza" : "Ridimensiona pannello fonti"}
+            aria-valuemin={minPaneWidth}
+            aria-valuemax={maxPaneWidth}
+            aria-valuenow={visiblePaneWidth}
             onPointerDown={startResize}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              e.preventDefault();
+              const delta = e.key === "ArrowLeft" ? 24 : -24;
+              setPaneWidth(fitPaneWidth(visiblePaneWidth + delta));
+            }}
           />
-          <aside className="inspector">{inspector}</aside>
+          {showDraft ? (
+            <aside className="document-pane" aria-label="Bozza del documento">
+              <header className="document-pane-header">
+                <h2><FileText size={17} /> Bozza</h2>
+                <IconButton label="Chiudi pannello bozza" onClick={() => setDraftDocked(false)}><X /></IconButton>
+              </header>
+              {documentWorkspace}
+            </aside>
+          ) : <aside className="inspector" aria-label="Fonti">{inspector}{reader}</aside>}
         </>
       )}
 
       {panel === "nav" && (
-        <Modal title="Studio" onClose={() => setPanel(null)}>
+        <Modal title="Studio" sheet onClose={() => setPanel(null)}>
           <div className="mobile-navigation">{nav}</div>
         </Modal>
       )}
+      {panel === "guide" && (
+        <WorkspaceGuide close={dismissGuide} />
+      )}
+      {panel === "document" && !showDraft && documentWorkspace && (
+        <Modal title="Bozza del documento" sheet className="document-sheet" onClose={() => setPanel(null)}>
+          {documentWorkspace}
+        </Modal>
+      )}
       {panel === "sources" && (
-        <Modal title="Documenti" onClose={() => setPanel(null)}>
-          {inspector}
+        <Modal
+          title={mobileReading && doc ? "Anteprima fonte" : "Documenti"}
+          sheet
+          onClose={() => setPanel(null)}
+        >
+          {mobileReading && reader ? (
+            <>
+              {reader}
+              <button
+                type="button"
+                className="outline full-width"
+                onClick={() => setMobileReading(false)}
+              >
+                <FileStack size={15} /> Mostra elenco documenti
+              </button>
+            </>
+          ) : (
+            <>{inspector}</>
+          )}
+        </Modal>
+      )}
+      {panel === "source-unavailable" && source && (
+        <Modal title="Fonte non disponibile" onClose={() => setPanel(null)}>
+          <p><strong>{source.name}</strong> · {source.label}</p>
+          <p className="muted">L’originale di questa citazione non è più disponibile nel contesto.</p>
+          {source.quote && <blockquote className="source-quote">{source.quote}</blockquote>}
         </Modal>
       )}
       {panel === "settings" && (
         <Settings
           studio={st}
+          theme={theme}
+          onThemeChange={setTheme}
+          initialTab={settingsTab}
           done={refreshThenVoid}
           close={() => setPanel(null)}
         />
@@ -1412,23 +2172,18 @@ function App() {
           studio={st}
           refresh={refreshThenVoid}
           close={() => setPanel(null)}
-          useTemplate={(t) => {
-            setTpl(t);
-            setKeepTpl(true);
-            setFieldValues({});
-            setPanel(null);
-            setText(
-              `Prepara "${t.name}" usando le fonti della pratica e le seguenti indicazioni: `,
-            );
-            draft.current?.focus();
-          }}
+          useTemplate={applyTemplate}
         />
       )}
       {panel === "folders" && (
         <FoldersPanel
           session={session}
+          initialInspectFolderId={inspectFolderId}
           onReload={reloadCurrentSession}
-          close={() => setPanel(null)}
+          close={() => {
+            setInspectFolderId(null);
+            setPanel(null);
+          }}
         />
       )}
       {panel === "practices" && (
@@ -1445,34 +2200,17 @@ function App() {
           session={session}
           complete={(next) => {
             setSession(next);
-            setTab("all");
+            setTab("selected");
+            setDocFilter("");
+            void refresh().catch(report);
           }}
           close={() => setPanel(null)}
         />
       )}
-      {panel === "search" && (
-        <SearchPanel
-          session={session}
-          studio={st}
-          onAttach={(id) =>
-            update({ selected: [...new Set([...session.selected, id])] })
-          }
-          onSource={openSource}
-          close={() => setPanel(null)}
-        />
-      )}
       {panel === "voice" && (
-        <Modal title="Conversazione vocale" onClose={() => setPanel(null)}>
-          <div className="voice-preview">
-            <AudioLines size={38} />
-            <h3>Gemini 3.8 Live</h3>
-            <small>Anteprima</small>
-            <p>
-              Potrai parlare con l’assistente e interromperlo durante la
-              risposta. Nel POC la conversazione avviene via testo.
-            </p>
-          </div>
-        </Modal>
+        <VoicePanel sessionId={session.id} online={st.online} close={() => setPanel(null)}
+          configure={() => openSettings("Assistente")}
+          saved={() => { void api<Session>(`/sessions/${session.id}`).then(updateChatTitle).catch(report); }} />
       )}
       {panel === "context" && (
         <Modal
@@ -1482,7 +2220,7 @@ function App() {
           <h3>
             {meter
               ? percent + " della finestra di input"
-              : "Conteggio in corso"}
+              : meterError ? "Stima non disponibile" : "Stima in corso"}
           </h3>
           <p>
             {meter
@@ -1494,57 +2232,75 @@ function App() {
               : meterError || "Preparazione della richiesta…"}
           </p>
           <p className="muted">
-            Il conteggio include istruzioni, cronologia, documenti selezionati,
-            esempi del modello attivo e passaggi recuperati. Per liberare spazio
-            puoi rimuovere un allegato e cercarne i passaggi nel fascicolo.
+            La stima usa le istruzioni, la cronologia e le fonti previste. Con Gemini
+            il conteggio effettivo si aggiorna all’invio.
           </p>
+        </Modal>
+      )}
+      {panel === "response" && (
+        <Modal title="Parametri assistente" description="Scegli modello e livello di pensiero per questa conversazione." onClose={() => setPanel(null)}>
+          <div className="response-options">
+            <div aria-hidden="true">
+              <span>Modello Gemini</span>
+              <span>Livello di pensiero</span>
+            </div>
+            <div>{responsePreferences}</div>
+          </div>
         </Modal>
       )}
       {panel === "details" && detail && (
         <Modal title="Dettagli della risposta" wide onClose={() => setPanel(null)}>
-          <dl>
-            <dt>Origine</dt>
-            <dd>
-              {detail.mode === "example"
-                ? "Conversazione sintetica precompilata"
-                : detail.mode === "local"
-                  ? "Ricerca estrattiva locale"
-                  : st.models[detail.model || ""] +
-                    " · " +
-                    st.levels[detail.level]}
-            </dd>
-            <dt>Strumenti utilizzati</dt>
-            <dd>{detail.trace.join(" · ") || "Nessun richiamo a strumenti"}</dd>
-            {detail.skills && detail.skills.length > 0 && (
+          <dl className="detail-metrics">
+            <div>
+              <dt>Origine</dt>
+              <dd>
+                {detail.mode === "example"
+                  ? "Esempio della pratica"
+                  : detail.mode === "local"
+                    ? "Ricerca locale"
+                    : detail.mode === "voice" ? `Gemini Live · ${detail.model}` : `Gemini ${st.models[detail.model || ""] || detail.model}`}
+              </dd>
+            </div>
+            <div>
+              <dt>{detail.mode === "voice" ? "Passaggi consultati" : "Fonti citate"}</dt>
+              <dd>{detail.sources.length + (detail.webSources?.length ?? 0)}</dd>
+            </div>
+            {detail.meter && (
+              <div>
+                <dt>Token di input</dt>
+                <dd>{fmt(detail.meter.used)}{detail.meter.estimated ? " (stima)" : ""}</dd>
+              </div>
+            )}
+            {detail.meter?.cached != null && (
+              <div>
+                <dt>Token dalla cache Gemini</dt>
+                <dd>{fmt(detail.meter.cached)}</dd>
+              </div>
+            )}
+          </dl>
+          <dl className="detail-trace">
+            {detail.mode === "gemini" && (
               <>
-                <dt>Skills attivate</dt>
-                <dd>{detail.skills.join(" · ")}</dd>
+                <dt>Livello di pensiero</dt>
+                <dd>{st.levels[detail.level]}</dd>
               </>
             )}
+            <dt>Strumenti utilizzati</dt>
+            <dd>{detail.trace.join("\n") || "Nessuno strumento richiamato"}</dd>
             {detail.plan && detail.plan.length > 0 && (
               <>
-                <dt>Piano agentico multi-retrieval</dt>
+                <dt>Azioni dell&apos;orchestratore</dt>
                 <dd>
                   <ul className="plan-detail-list">
                     {detail.plan.map((p, idx) => (
                       <li key={idx}>
-                        <strong>{p.strategy}</strong>
-                        {p.docFilter ? ` [${p.docFilter}]` : ""}: &laquo;
-                        {p.query}&raquo; → {p.hits} risultati ({p.reason})
+                        <strong>{strategyLabel(p.strategy)}</strong>
+                        <small>{p.hits} {p.hits === 1 ? "risultato" : "risultati"}</small>
+                        <span>«{p.query}»{p.docFilter && ` · ${p.docFilter}`}</span>
+                        <span className="plan-reason">{p.reason}</span>
                       </li>
                     ))}
                   </ul>
-                </dd>
-              </>
-            )}
-            <dt>Fonti citate</dt>
-            <dd>{detail.sources.length}</dd>
-            {detail.meter && (
-              <>
-                <dt>Token di input</dt>
-                <dd>
-                  {fmt(detail.meter.used)}
-                  {detail.meter.estimated ? " (stima)" : ""}
                 </dd>
               </>
             )}
@@ -1556,12 +2312,24 @@ function App() {
                 </dd>
               </>
             )}
-            <dt>Prompt di sistema · v{detail.configVersion}</dt>
-            <dd>{version?.prompt || "Caricamento…"}</dd>
           </dl>
+          <details className="system-prompt">
+            <summary>Prompt di sistema · v{detail.configVersion}</summary>
+            <p>{version?.prompt || versionError || "Caricamento…"}</p>
+          </details>
         </Modal>
       )}
 
+      {deleteDocTarget && (
+        <ConfirmModal
+          title="Elimina documento"
+          message={`Vuoi eliminare definitivamente "${deleteDocTarget.name}" dalla pratica? Le citazioni già presenti nelle risposte resteranno, ma non sarà più possibile aprirne l'originale.`}
+          confirmLabel="Elimina documento"
+          busy={editing}
+          onConfirm={() => void deleteDocForever(deleteDocTarget)}
+          onCancel={() => setDeleteDocTarget(null)}
+        />
+      )}
       {deleteSessionTarget && (
         <ConfirmModal
           title="Elimina conversazione"
@@ -1570,16 +2338,6 @@ function App() {
           busy={editing}
           onConfirm={() => void confirmDeleteSession()}
           onCancel={() => setDeleteSessionTarget(null)}
-        />
-      )}
-      {deleteDocTarget && (
-        <ConfirmModal
-          title="Elimina documento"
-          message={`Vuoi rimuovere "${deleteDocTarget.name}" dalla pratica e dal relativo indice di ricerca?`}
-          confirmLabel="Elimina documento"
-          busy={editing}
-          onConfirm={() => void confirmDeleteDoc()}
-          onCancel={() => setDeleteDocTarget(null)}
         />
       )}
     </div>

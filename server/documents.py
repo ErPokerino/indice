@@ -1,5 +1,7 @@
 import csv
+import email
 import hashlib
+import html
 import io
 import json
 import os
@@ -7,23 +9,28 @@ import re
 import string
 import zipfile
 from datetime import datetime, timezone
+from email import policy as email_policy
 from pathlib import Path
 from uuid import uuid4
+from xml.etree import ElementTree as ET
 
-import pymupdf as fitz
+import pymupdf
+
+fitz = pymupdf
 from docx import Document
 from docx.shared import Pt
-from docx.table import Table
 from fastapi import HTTPException
+from markdown_it import MarkdownIt
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from PIL import Image
 
-from .store import ROOT, cleanup_orphan_files, data_dir, dump
+from .store import ROOT, data_dir, dump
 
 MIME = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".eml": "message/rfc822",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".txt": "text/plain",
     ".md": "text/markdown",
@@ -32,6 +39,10 @@ MIME = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
 }
+
+W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+MAX_EML_DEPTH = 4
 
 SKIP_DIRS = {
     ".git",
@@ -46,7 +57,7 @@ SKIP_DIRS = {
     "$RECYCLE.BIN",
     "System Volume Information",
 }
-MAX_FOLDER_FILES = 200
+MAX_SCAN_FILES = 10000
 
 
 def fragment(label, text, page=None, rects=None, visual=False):
@@ -58,11 +69,391 @@ def blocks(label, text):
         yield fragment(label, text[start : start + 3000])
 
 
+def _to_roman(n: int) -> str:
+    out = ""
+    for value, digits in (
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+        (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+        (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ):
+        out += digits * (n // value)
+        n %= value
+    return out
+
+
+_DOCX_NUMBER_FORMATS = {
+    "decimal": str,
+    "decimalZero": lambda n: f"{n:02d}",
+    "lowerLetter": lambda n: chr(97 + (n - 1) % 26) * ((n - 1) // 26 + 1),
+    "upperLetter": lambda n: chr(65 + (n - 1) % 26) * ((n - 1) // 26 + 1),
+    "lowerRoman": _to_roman,
+    "upperRoman": lambda n: _to_roman(n).upper(),
+    "none": lambda n: "",
+}
+
+
+def _xml_val(el, child: str) -> str | None:
+    found = el.find(W_NS + child) if el is not None else None
+    return found.get(W_NS + "val") if found is not None else None
+
+
+class _DocxNumbering:
+    """Resolve Word automatic paragraph numbering and heading levels from styles/numbering XML."""
+
+    def __init__(self, z: zipfile.ZipFile):
+        def part(name: str):
+            return ET.fromstring(z.read(name)) if name in z.namelist() else ET.Element("none")
+
+        self.style_numpr: dict[str, ET.Element] = {}
+        self.style_parent: dict[str, str | None] = {}
+        self.style_name: dict[str, str] = {}
+        self.style_outline: dict[str, int] = {}
+        for style in part("word/styles.xml").findall(W_NS + "style"):
+            sid = style.get(W_NS + "styleId")
+            if not sid:
+                continue
+            self.style_parent[sid] = _xml_val(style, "basedOn")
+            if sname := _xml_val(style, "name"):
+                self.style_name[sid] = sname
+            if (numpr := style.find(f"{W_NS}pPr/{W_NS}numPr")) is not None:
+                self.style_numpr[sid] = numpr
+            if (ol := _xml_val(style.find(W_NS + "pPr"), "outlineLvl")) is not None and ol.isdigit():
+                lvl = int(ol)
+                if 0 <= lvl <= 5:
+                    self.style_outline[sid] = lvl + 1
+
+        numbering = part("word/numbering.xml")
+        self.levels: dict[str, dict[int, ET.Element]] = {}
+        links: dict[str, str | None] = {}
+        for abstract in numbering.findall(W_NS + "abstractNum"):
+            aid = abstract.get(W_NS + "abstractNumId")
+            if not aid:
+                continue
+            self.levels[aid] = {
+                int(lvl.get(W_NS + "ilvl")): lvl
+                for lvl in abstract.findall(W_NS + "lvl")
+                if (lvl.get(W_NS + "ilvl") or "").isdigit()
+            }
+            links[aid] = _xml_val(abstract, "numStyleLink")
+
+        self.nums: dict[str, list] = {}
+        for num in numbering.findall(W_NS + "num"):
+            nid = num.get(W_NS + "numId")
+            if not nid:
+                continue
+            overrides = num.findall(W_NS + "lvlOverride")
+            starts = {
+                int(o.get(W_NS + "ilvl")): int(_xml_val(o, "startOverride"))
+                for o in overrides
+                if (o.get(W_NS + "ilvl") or "").isdigit()
+                and (_xml_val(o, "startOverride") or "").lstrip("-").isdigit()
+            }
+            formats = {
+                int(o.get(W_NS + "ilvl")): o.find(W_NS + "lvl")
+                for o in overrides
+                if (o.get(W_NS + "ilvl") or "").isdigit() and o.find(W_NS + "lvl") is not None
+            }
+            self.nums[nid] = [_xml_val(num, "abstractNumId"), starts, formats]
+
+        for entry in self.nums.values():
+            if (style := links.get(entry[0])) and (linked := _xml_val(self.style_numpr.get(style), "numId")) in self.nums:
+                entry[0] = self.nums[linked][0]
+
+        self.counts: dict[str, dict[int, int]] = {}
+        self.used: set[str] = set()
+
+    def levels_of(self, num_id: str) -> dict[int, ET.Element]:
+        aid, _, formats = self.nums[num_id]
+        return {**self.levels.get(aid, {}), **formats}
+
+    def heading_level(self, paragraph: ET.Element) -> int | None:
+        ppr = paragraph.find(W_NS + "pPr")
+        if (ol := _xml_val(ppr, "outlineLvl")) is not None and ol.isdigit():
+            lvl = int(ol)
+            if 0 <= lvl <= 5:
+                return lvl + 1
+        style = _xml_val(ppr, "pStyle")
+        seen: set[str] = set()
+        while style and style not in seen:
+            seen.add(style)
+            sname = self.style_name.get(style, style)
+            if re.match(r"^(?:heading|titolo)\b", sname, re.I):
+                m = re.search(r"(\d+)", sname)
+                return min(6, max(1, int(m.group(1)))) if m else 1
+            if style in self.style_outline:
+                return self.style_outline[style]
+            style = self.style_parent.get(style)
+        return None
+
+    def numbering_of(self, paragraph: ET.Element):
+        ppr = paragraph.find(W_NS + "pPr")
+        chain = [ppr.find(W_NS + "numPr") if ppr is not None else None]
+        styles: list[str] = []
+        style = _xml_val(ppr, "pStyle")
+        while style and style not in styles:
+            styles.append(style)
+            chain.append(self.style_numpr.get(style))
+            style = self.style_parent.get(style)
+
+        def inherited(name: str):
+            return next((v for v in (_xml_val(numpr, name) for numpr in chain) if v is not None), None)
+
+        num_id, ilvl = inherited("numId"), inherited("ilvl")
+        if ilvl is None and num_id in self.nums:
+            ilvl = next((i for i, lvl in self.levels_of(num_id).items() if _xml_val(lvl, "pStyle") in styles), 0)
+        return num_id, int(ilvl or 0)
+
+    def label(self, paragraph: ET.Element) -> str:
+        num_id, ilvl = self.numbering_of(paragraph)
+        if num_id not in self.nums:
+            return ""
+        aid, starts, _ = self.nums[num_id]
+        levels = self.levels_of(num_id)
+        if ilvl not in levels:
+            return ""
+
+        def start(i: int) -> int:
+            raw_start = _xml_val(levels.get(i), "start")
+            return starts[i] if i in starts else int(raw_start) if (raw_start or "").lstrip("-").isdigit() else 1
+
+        counts = self.counts.setdefault(aid, {})
+        if num_id not in self.used:
+            self.used.add(num_id)
+            for i in [i for i in counts if starts and i >= min(starts)]:
+                del counts[i]
+        for deeper in [i for i in counts if i > ilvl]:
+            del counts[deeper]
+        counts[ilvl] = counts[ilvl] + 1 if ilvl in counts else start(ilvl)
+        lvl = levels[ilvl]
+        if _xml_val(lvl, "numFmt") == "bullet":
+            return "•"
+        legal = lvl.find(W_NS + "isLgl") is not None
+
+        def number(match):
+            i = int(match.group(1)) - 1
+            fmt = "decimal" if legal else _xml_val(levels.get(i), "numFmt")
+            return _DOCX_NUMBER_FORMATS.get(fmt, str)(counts.get(i, start(i)))
+
+        return re.sub(r"%([1-9])", number, _xml_val(lvl, "lvlText") or "").strip()
+
+
+def _docx_inline(el: ET.Element, out: list[str] | None = None) -> list[str]:
+    if out is None:
+        out = []
+    for child in el:
+        tag = child.tag
+        if tag in (W_NS + "t", W_NS + "delText"):
+            out.append(child.text or "")
+        elif tag == W_NS + "tab":
+            out.append("\t")
+        elif tag in (W_NS + "br", W_NS + "cr"):
+            out.append("\n")
+        elif tag in (W_NS + "ins", W_NS + "moveTo"):
+            inner = "".join(_docx_inline(child, []))
+            if inner:
+                out.append(f"[inserito: {inner}]")
+        elif tag in (W_NS + "del", W_NS + "moveFrom"):
+            inner = "".join(_docx_inline(child, []))
+            if inner:
+                out.append(f"[eliminato: {inner}]")
+        elif tag == W_NS + "commentReference":
+            cid = child.get(W_NS + "id")
+            if cid is not None:
+                out.append(f"[commento {cid}]")
+        elif tag in (W_NS + "footnoteReference", W_NS + "endnoteReference"):
+            nid = child.get(W_NS + "id")
+            if nid is not None:
+                out.append(f"[nota {nid}]")
+        elif tag not in (W_NS + "pPr", W_NS + "rPr", W_NS + "instrText", MC_FALLBACK):
+            _docx_inline(child, out)
+    return out
+
+
+def _docx_collect_paragraphs(el: ET.Element, numbering: _DocxNumbering | None = None) -> list[str]:
+    texts: list[str] = []
+    for child in el:
+        if child.tag == W_NS + "p":
+            label = numbering.label(child) if numbering else ""
+            raw_text = "".join(_docx_inline(child, []))
+            full = f"{label} {raw_text}".strip() if label else raw_text.strip()
+            if full:
+                texts.append(full)
+        elif child.tag == W_NS + "tbl":
+            for row in child.findall(W_NS + "tr"):
+                cells = [
+                    " / ".join(_docx_collect_paragraphs(tc, numbering))
+                    for tc in row.findall(W_NS + "tc")
+                ]
+                if any(cells):
+                    texts.append(" | ".join(cells))
+        elif child.tag in (W_NS + "sdt", W_NS + "sdtContent", W_NS + "txbxContent"):
+            texts.extend(_docx_collect_paragraphs(child, numbering))
+    return texts
+
+
+def _docx_body_items(el: ET.Element):
+    for child in el:
+        if child.tag in (W_NS + "p", W_NS + "tbl"):
+            yield child
+        elif child.tag in (W_NS + "sdt", W_NS + "sdtContent", W_NS + "body"):
+            yield from _docx_body_items(child)
+
+
+def extract_docx_entries(raw: bytes) -> list[tuple[str, str, int | None]]:
+    """Extract DOCX paragraphs, tables, tracked changes, comments, notes, headers, and footers."""
+    stream = io.BytesIO(raw)
+    with zipfile.ZipFile(stream) as z:
+        if sum(i.file_size for i in z.infolist()) > 100_000_000:
+            raise ValueError("Documento Office troppo grande dopo la decompressione.")
+        names = set(z.namelist())
+        if "word/document.xml" not in names:
+            raise ValueError("Struttura DOCX non valida (manca word/document.xml).")
+
+        entries: list[tuple[str, str, int | None]] = []
+        numbering = _DocxNumbering(z)
+        body = ET.fromstring(z.read("word/document.xml"))
+        body_el = body.find(W_NS + "body")
+        root_el = body_el if body_el is not None else body
+
+        for i, item in enumerate(_docx_body_items(root_el), 1):
+            if item.tag == W_NS + "p":
+                lbl = numbering.label(item)
+                raw_text = "".join(_docx_inline(item, []))
+                text = f"{lbl} {raw_text}".strip() if lbl else raw_text.strip()
+                if text:
+                    entries.append((f"Paragrafo {i}", text, numbering.heading_level(item)))
+            elif item.tag == W_NS + "tbl":
+                for n, row in enumerate(item.findall(W_NS + "tr"), 1):
+                    cells = [
+                        " / ".join(_docx_collect_paragraphs(tc, numbering))
+                        for tc in row.findall(W_NS + "tc")
+                    ]
+                    if any(cells):
+                        entries.append((f"Tabella {i} · riga {n}", " | ".join(cells), None))
+
+        seen_hf: set[tuple[str, str]] = set()
+        for kind, prefix in (("header", "Intestazione"), ("footer", "Piè di pagina")):
+            for name in sorted(n for n in names if re.fullmatch(rf"word/{kind}\d*\.xml", n)):
+                txt = " ".join(_docx_collect_paragraphs(ET.fromstring(z.read(name)))).strip()
+                if txt and (prefix, txt) not in seen_hf:
+                    seen_hf.add((prefix, txt))
+                    entries.append((prefix, txt, None))
+
+        for xml_name, tag_name, prefix in (
+            ("word/footnotes.xml", "footnote", "Nota"),
+            ("word/endnotes.xml", "endnote", "Nota finale"),
+            ("word/comments.xml", "comment", "Commento"),
+        ):
+            if xml_name not in names:
+                continue
+            for note in ET.fromstring(z.read(xml_name)).findall(W_NS + tag_name):
+                if note.get(W_NS + "type") in ("separator", "continuationSeparator"):
+                    continue
+                nid = note.get(W_NS + "id") or ""
+                author = (note.get(W_NS + "author") or "").strip()
+                txt = " ".join(_docx_collect_paragraphs(note)).strip()
+                if not txt:
+                    continue
+                lbl = f"{prefix} {nid}".strip()
+                if author:
+                    lbl += f" ({author})"
+                entries.append((lbl, txt, None))
+
+        return entries
+
+
+def _html_to_text(markup: str) -> str:
+    cleaned = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", markup)
+    cleaned = re.sub(r"(?i)<(br|p|div|tr|li|h[1-6])\b[^>]*>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    return re.sub(r"\n\s*\n+", "\n\n", html.unescape(cleaned)).strip()
+
+
+def _decode_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def extract_eml_entries(raw: bytes, _depth: int = 0) -> list[tuple[str, str]]:
+    """Extract headers, plain/HTML body, and supported attachments from an EML file."""
+    if _depth > MAX_EML_DEPTH:
+        return [("Avviso email", "[Nidificazione email troppo profonda per ulteriori allegati]")]
+    if b"\x00" in raw:
+        raise ValueError("Il file EML non contiene testo leggibile.")
+
+    msg = email.message_from_bytes(raw, policy=email_policy.default)
+    entries: list[tuple[str, str]] = []
+
+    headers = [f"{h}: {msg[h]}" for h in ("From", "To", "Cc", "Date", "Subject") if msg[h]]
+    if headers:
+        entries.append(("Intestazioni email", "\n".join(headers)))
+
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is not None:
+        try:
+            body_raw = body.get_content()
+            if not isinstance(body_raw, str):
+                body_raw = _decode_bytes(bytes(body_raw))
+        except (LookupError, UnicodeDecodeError, ValueError):
+            payload = body.get_payload(decode=True) or b""
+            body_raw = _decode_bytes(payload)
+        body_text = _html_to_text(body_raw) if body.get_content_type() == "text/html" else body_raw.strip()
+        for n, line in enumerate(body_text.splitlines(), 1):
+            if line.strip():
+                entries.append((f"Corpo email · riga {n}", line))
+
+    for part in msg.iter_attachments():
+        raw_name = part.get_filename() or part.get_content_type() or "allegato"
+        att_name = Path(raw_name.replace("\\", "/")).name
+        att_ext = Path(att_name).suffix.lower()
+        ctype = part.get_content_type()
+        try:
+            if ctype == "message/rfc822":
+                inner_obj = part.get_content()
+                inner_raw = (
+                    inner_obj.as_bytes()
+                    if hasattr(inner_obj, "as_bytes")
+                    else (part.get_payload(decode=True) or b"")
+                )
+                for sub_lbl, sub_txt in extract_eml_entries(inner_raw, _depth + 1):
+                    entries.append((f"Email allegata: {att_name} · {sub_lbl}", sub_txt))
+            elif att_ext in MIME and att_ext not in (".png", ".jpg", ".jpeg"):
+                att_raw = part.get_payload(decode=True)
+                if not att_raw:
+                    continue
+                if len(att_raw) > 32 * 1024 * 1024:
+                    entries.append((f"Allegato: {att_name}", "[Allegato troppo grande (> 32 MB)]"))
+                    continue
+                if att_ext == ".eml":
+                    for sub_lbl, sub_txt in extract_eml_entries(att_raw, _depth + 1):
+                        entries.append((f"Email allegata: {att_name} · {sub_lbl}", sub_txt))
+                else:
+                    _, sub_parts = extract(att_raw, att_ext)
+                    for _, sub_lbl, sub_txt, _, is_vis in sub_parts:
+                        text_val = sub_txt.strip() if sub_txt.strip() else (
+                            "[Pagina PDF scansionata senza testo estraibile]" if is_vis else ""
+                        )
+                        if text_val:
+                            entries.append((f"Allegato: {att_name} · {sub_lbl}", text_val))
+            else:
+                entries.append(
+                    (f"Allegato: {att_name}", f"[Allegato non letto automaticamente: {att_name} ({ctype})]")
+                )
+        except Exception as e:
+            entries.append((f"Allegato: {att_name}", f"[Allegato non leggibile: {e}]"))
+
+    if not entries:
+        raise ValueError("Il file EML non contiene contenuti leggibili.")
+    return entries
+
+
 def extract(raw, ext):
     stream = io.BytesIO(raw)
     parts = []
     pages = 1
-    if ext in (".docx", ".xlsx"):
+    if ext == ".xlsx":
         with zipfile.ZipFile(stream) as z:
             if sum(i.file_size for i in z.infolist()) > 100_000_000:
                 raise ValueError(
@@ -96,18 +487,11 @@ def extract(raw, ext):
             img.verify()
         parts.append(fragment("Immagine", "", 1, visual=True))
     elif ext == ".docx":
-        doc = Document(stream)
-        for i, item in enumerate(doc.iter_inner_content(), 1):
-            if isinstance(item, Table):
-                for n, row in enumerate(item.rows, 1):
-                    parts.extend(
-                        blocks(
-                            f"Tabella {i} · riga {n}",
-                            " | ".join(c.text for c in row.cells),
-                        )
-                    )
-            elif item.text.strip():
-                parts.extend(blocks(f"Paragrafo {i}", item.text))
+        for label, text, _ in extract_docx_entries(raw):
+            parts.extend(blocks(label, text))
+    elif ext == ".eml":
+        for label, text in extract_eml_entries(raw):
+            parts.extend(blocks(label, text))
     elif ext == ".xlsx":
         book = load_workbook(stream, read_only=True, data_only=False)
         try:
@@ -153,23 +537,25 @@ def extract_plain_text(name: str, raw: bytes) -> tuple[str, str]:
     if ext not in MIME or ext in (".png", ".jpg", ".jpeg"):
         raise HTTPException(
             415,
-            "Formato esempio non supportato. Usa PDF, DOCX, TXT, MD, CSV o XLSX.",
+            "Formato esempio non supportato. Usa PDF, DOCX, EML, TXT, MD, CSV o XLSX.",
         )
     if not raw or len(raw) > 32 * 1024 * 1024:
         raise HTTPException(413, "Carica un file non vuoto di massimo 32 MB.")
     try:
-        _, parts = extract(raw, ext)
+        pages, parts = extract(raw, ext)
     except Exception as e:
         raise HTTPException(422, f"Impossibile leggere {clean_name}. {e}") from e
     text = "\n".join(p[2] for p in parts if p[2].strip())
     if not text.strip():
+        if ext == ".pdf" and pages > 0:
+            return MIME[ext], "[PDF grafico/scansionato allegato come modulo compilabile]"
         raise HTTPException(
             422, "L'esempio allegato non contiene testo estraibile utilizzabile."
         )
     return MIME[ext], text[:24000]
 
 
-def delete_doc(con, doc_id: int):
+def delete_doc(con, doc_id: int, replacement_id: int | None = None):
     doc = con.execute("SELECT id, matter, file FROM docs WHERE id=?", (doc_id,)).fetchone()
     if not doc:
         return
@@ -184,11 +570,17 @@ def delete_doc(con, doc_id: int):
     for s in con.execute(
         "SELECT id, selected FROM sessions WHERE matter=?", (doc["matter"],)
     ).fetchall():
-        sel = [i for i in json.loads(s["selected"]) if i != doc_id]
-        con.execute(
-            "UPDATE sessions SET selected=? WHERE id=?", (dump(sel), s["id"])
-        )
-    cleanup_orphan_files(con, [doc["file"]])
+        selected = json.loads(s["selected"])
+        if doc_id in selected:
+            selected = list(dict.fromkeys(
+                replacement_id if i == doc_id else i
+                for i in selected
+                if i != doc_id or replacement_id is not None
+            ))
+            con.execute(
+                "UPDATE sessions SET selected=? WHERE id=?", (dump(selected), s["id"])
+            )
+    return doc["file"]
 
 
 def ingest(
@@ -205,31 +597,28 @@ def ingest(
     ext = Path(base_name).suffix.lower()
     if ext not in MIME:
         raise HTTPException(
-            415, "Formato non supportato. Usa PDF, DOCX, XLSX, CSV, TXT, MD, JPG o PNG."
+            415, "Formato non supportato. Usa PDF, DOCX, EML, XLSX, CSV, TXT, MD, JPG o PNG."
         )
     if not raw or len(raw) > 32 * 1024 * 1024:
         raise HTTPException(413, "Carica un file non vuoto di massimo 32 MB.")
     display_name = base_name
-    if rel_path and ("/" in rel_path or "\\" in rel_path):
-        norm_rel = rel_path.replace("\\", "/")
-        conflict = con.execute(
-            "SELECT id, rel_path FROM docs WHERE matter=? AND name=? LIMIT 1",
-            (matter, base_name),
-        ).fetchone()
-        if conflict and conflict["rel_path"] != norm_rel:
-            display_name = norm_rel
     filename = hashlib.sha256(raw).hexdigest() + ext
-    old = con.execute(
-        "SELECT id FROM docs WHERE matter=? AND name=? AND file=?",
-        (matter, display_name, filename),
-    ).fetchone()
-    if old:
-        if folder_id is not None:
-            con.execute(
-                "UPDATE docs SET folder_id=?, rel_path=?, source_mtime=? WHERE id=?",
-                (folder_id, rel_path, source_mtime, old[0]),
-            )
-        return old[0]
+    if folder_id is None:
+        old = con.execute(
+            "SELECT id FROM docs WHERE matter=? AND name=? AND file=? AND folder_id IS NULL",
+            (matter, display_name, filename),
+        ).fetchone()
+        if old:
+            return old[0]
+    elif rel_path:
+        display_name = rel_path
+        old = con.execute(
+            "SELECT id FROM docs WHERE folder_id=? AND rel_path=? AND file=?",
+            (folder_id, rel_path, filename),
+        ).fetchone()
+        if old:
+            con.execute("UPDATE docs SET source_mtime=? WHERE id=?", (source_mtime, old[0]))
+            return old[0]
     try:
         pages, parts = extract(raw, ext)
     except Exception as e:
@@ -261,124 +650,73 @@ def ingest(
     return doc
 
 
-def _iter_folder_files(root: Path, recursive: bool):
-    found = []
+def count_folder_files(root: Path, recursive: bool) -> tuple[int, int, bool]:
+    supported = 0
+    total = 0
+    limited = False
     if recursive:
-        for dirpath, dirnames, filenames in os.walk(root):
+        def fail_walk(error):
+            raise error
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=fail_walk):
             dirnames[:] = sorted(
                 d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
             )
             for fname in sorted(filenames):
                 if fname.startswith(".") or fname.startswith("~$"):
                     continue
-                p = Path(dirpath) / fname
-                if p.suffix.lower() in MIME:
-                    found.append(p)
-                    if len(found) >= MAX_FOLDER_FILES:
-                        return found
+                total += 1
+                if Path(fname).suffix.lower() in MIME:
+                    supported += 1
+                if total >= MAX_SCAN_FILES:
+                    limited = True
+                    return supported, total, limited
     else:
         for p in sorted(root.iterdir()):
             if not p.is_file():
                 continue
             if p.name.startswith(".") or p.name.startswith("~$"):
                 continue
+            total += 1
             if p.suffix.lower() in MIME:
-                found.append(p)
-                if len(found) >= MAX_FOLDER_FILES:
-                    return found
-    return found
+                supported += 1
+            if total >= MAX_SCAN_FILES:
+                limited = True
+                return supported, total, limited
+    return supported, total, limited
 
 
-def sync_folder(con, folder_row) -> dict:
+def sync_folder(con, folder_row) -> tuple[dict, list[str]]:
     folder_path = Path(folder_row["path"])
     if not folder_path.exists() or not folder_path.is_dir():
         raise HTTPException(
             404, f"Cartella non trovata o non accessibile: {folder_row['path']}"
         )
-    files = _iter_folder_files(folder_path, bool(folder_row["recursive"]))
-    existing = {
-        r["rel_path"]: dict(r)
-        for r in con.execute(
-            "SELECT id, name, file, rel_path, source_mtime FROM docs WHERE folder_id=?",
-            (folder_row["id"],),
-        ).fetchall()
-        if r["rel_path"]
-    }
-    seen = set()
-    added = 0
-    updated = 0
-    unchanged = 0
-    skipped = 0
-    for p in files:
-        rel = p.relative_to(folder_path).as_posix()
-        seen.add(rel)
-        try:
-            stat = p.stat()
-            if stat.st_size == 0 or stat.st_size > 32 * 1024 * 1024:
-                skipped += 1
-                continue
-            mtime = stat.st_mtime
-            prev = existing.get(rel)
-            if (
-                prev
-                and prev["source_mtime"] is not None
-                and abs(prev["source_mtime"] - mtime) < 0.01
-            ):
-                unchanged += 1
-                continue
-            raw = p.read_bytes()
-            if prev:
-                delete_doc(con, prev["id"])
-                ingest(
-                    con,
-                    folder_row["matter"],
-                    p.name,
-                    raw,
-                    folder_id=folder_row["id"],
-                    rel_path=rel,
-                    source_mtime=mtime,
-                )
-                updated += 1
-            else:
-                ingest(
-                    con,
-                    folder_row["matter"],
-                    p.name,
-                    raw,
-                    folder_id=folder_row["id"],
-                    rel_path=rel,
-                    source_mtime=mtime,
-                )
-                added += 1
-        except (OSError, HTTPException):
-            skipped += 1
-
-    removed = 0
-    for rel, prev in existing.items():
-        if rel not in seen:
-            delete_doc(con, prev["id"])
-            removed += 1
+    try:
+        supported_count, total_count, limited = count_folder_files(
+            folder_path, bool(folder_row["recursive"])
+        )
+    except OSError as e:
+        raise HTTPException(409, "Impossibile leggere tutte le sottocartelle.") from e
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    count = con.execute(
-        "SELECT COUNT(*) FROM docs WHERE folder_id=?", (folder_row["id"],)
-    ).fetchone()[0]
     con.execute(
         "UPDATE matter_folders SET last_sync=?, file_count=? WHERE id=?",
-        (now, count, folder_row["id"]),
+        (now, supported_count, folder_row["id"]),
     )
     return {
-        "added": added,
-        "updated": updated,
-        "removed": removed,
-        "unchanged": unchanged,
-        "skipped": skipped,
-        "fileCount": count,
+        "fileCount": supported_count,
+        "totalFiles": total_count,
+        "limited": limited,
         "lastSync": now,
-    }
+    }, []
 
 
-def browse_directories(raw_path: str | None = None) -> dict:
+BROWSE_ENTRY_LIMIT = 120
+BROWSE_FILE_LIMIT = 250
+
+
+def browse_directories(raw_path: str | None = None, query: str = "") -> dict:
     home = Path.home()
     shortcuts = [
         {"label": "Cartella progetto", "path": str(ROOT)},
@@ -389,6 +727,7 @@ def browse_directories(raw_path: str | None = None) -> dict:
         if candidate.is_dir():
             shortcuts.append({"label": label, "path": str(candidate)})
 
+    needle = (query or "").strip().casefold()
     if not raw_path or not raw_path.strip():
         entries = []
         if os.name == "nt":
@@ -405,6 +744,13 @@ def browse_directories(raw_path: str | None = None) -> dict:
             "parent": "",
             "shortcuts": shortcuts,
             "entries": entries,
+            "files": [],
+            "entriesCount": len(entries),
+            "filesCount": 0,
+            "entriesTruncated": False,
+            "filesTruncated": False,
+            "query": "",
+            "totalFilesCount": 0,
             "supportedFilesCount": 0,
         }
 
@@ -417,24 +763,46 @@ def browse_directories(raw_path: str | None = None) -> dict:
         raise HTTPException(404, f"Cartella non trovata: {raw_path}")
 
     entries = []
+    files = []
+    total_files = 0
     supported_count = 0
     try:
         for item in sorted(resolved.iterdir(), key=lambda x: x.name.lower()):
-            if item.name.startswith(".") or item.name in SKIP_DIRS:
+            if item.name.startswith(".") or item.name.startswith("~$") or item.name in SKIP_DIRS:
                 continue
             if item.is_dir():
+                if needle and needle not in item.name.casefold():
+                    continue
                 sub_count = 0
                 try:
                     for sub in item.iterdir():
-                        if sub.is_file() and sub.suffix.lower() in MIME:
+                        if sub.is_file() and not sub.name.startswith(".") and not sub.name.startswith("~$"):
                             sub_count += 1
                 except OSError:
                     pass
                 entries.append(
                     {"name": item.name, "path": str(item), "files": sub_count}
                 )
-            elif item.is_file() and item.suffix.lower() in MIME:
-                supported_count += 1
+            elif item.is_file():
+                total_files += 1
+                ext = item.suffix.lower()
+                is_supported = ext in MIME
+                if is_supported:
+                    supported_count += 1
+                if needle and needle not in item.name.casefold():
+                    continue
+                try:
+                    size = item.stat().st_size
+                except OSError:
+                    size = 0
+                files.append(
+                    {
+                        "name": item.name,
+                        "ext": ext,
+                        "size": size,
+                        "supported": is_supported,
+                    }
+                )
     except OSError as e:
         raise HTTPException(403, f"Impossibile leggere la cartella: {e}") from e
 
@@ -445,21 +813,46 @@ def browse_directories(raw_path: str | None = None) -> dict:
         "current": str(resolved),
         "parent": parent,
         "shortcuts": shortcuts,
-        "entries": entries[:120],
+        "entries": entries[:BROWSE_ENTRY_LIMIT],
+        "files": files[:BROWSE_FILE_LIMIT],
+        # Conteggi dopo il filtro, per dire all'interfaccia che l'elenco e' parziale.
+        "entriesCount": len(entries),
+        "filesCount": len(files),
+        "entriesTruncated": len(entries) > BROWSE_ENTRY_LIMIT,
+        "filesTruncated": len(files) > BROWSE_FILE_LIMIT,
+        "query": (query or "").strip(),
+        "totalFilesCount": total_files,
         "supportedFilesCount": supported_count,
     }
 
 
-def _add_formatted_runs(paragraph, text: str):
-    parts = re.split(r"(\*\*[^*]+\*\*)", text)
-    for part in parts:
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
-            run = paragraph.add_run(part[2:-2])
-            run.bold = True
-        else:
-            paragraph.add_run(part)
+_DOCX_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("strikethrough")
+
+
+def _add_formatted_runs(paragraph, text: str, *, bold=False):
+    styles = {"strong": 0, "em": 0, "s": 0}
+    link = None
+    for token in _DOCX_MARKDOWN.parseInline(text)[0].children or []:
+        mark = token.type.removesuffix("_open").removesuffix("_close")
+        if mark in styles:
+            styles[mark] += token.nesting
+        elif token.type in ("text", "code_inline", "image"):
+            run = paragraph.add_run(token.content)
+            if bold or styles["strong"]:
+                run.bold = True
+            if styles["em"]:
+                run.italic = True
+            if styles["s"]:
+                run.font.strike = True
+            if token.type == "code_inline":
+                run.font.name = "Consolas"
+        elif token.type in ("softbreak", "hardbreak"):
+            paragraph.add_run().add_break()
+        elif token.type == "link_open":
+            link = token.attrGet("href") if token.markup != "autolink" else None
+        elif token.type == "link_close" and link:
+            paragraph.add_run(f" ({link})")
+            link = None
 
 
 def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
@@ -498,18 +891,12 @@ def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
                     for c_idx in range(ncols):
                         val = row_vals[c_idx] if c_idx < len(row_vals) else ""
                         p = table.rows[r_idx].cells[c_idx].paragraphs[0]
-                        if r_idx == 0:
-                            run = p.add_run(val)
-                            run.bold = True
-                        else:
-                            _add_formatted_runs(p, val)
+                        _add_formatted_runs(p, val, bold=r_idx == 0)
             continue
-        if stripped.startswith("### "):
-            doc.add_heading(stripped[4:].strip(), level=3)
-        elif stripped.startswith("## "):
-            doc.add_heading(stripped[3:].strip(), level=2)
-        elif stripped.startswith("# "):
-            doc.add_heading(stripped[2:].strip(), level=1)
+        heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if heading:
+            p = doc.add_heading(level=len(heading[1]))
+            _add_formatted_runs(p, heading[2])
         elif stripped.startswith(("- ", "* ")):
             p = doc.add_paragraph(style="List Bullet")
             _add_formatted_runs(p, stripped[2:].strip())
@@ -520,8 +907,9 @@ def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
         elif stripped.startswith("> "):
             p = doc.add_paragraph()
             p.paragraph_format.left_indent = Pt(18)
-            run = p.add_run(stripped[2:].strip())
-            run.italic = True
+            _add_formatted_runs(p, stripped[2:].strip())
+            for run in p.runs:
+                run.italic = True
         else:
             p = doc.add_paragraph()
             _add_formatted_runs(p, stripped)
@@ -530,3 +918,151 @@ def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
+
+
+_PDF_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("strikethrough").enable("table")
+
+_PDF_STYLE = """
+body {
+  font-family: sans-serif;
+  font-size: 10pt;
+  line-height: 1.48;
+  color: #1c1917;
+}
+h1 {
+  font-size: 16pt;
+  color: #1e1b4b;
+  border-bottom: 1pt solid #cbd5e1;
+  padding-bottom: 4pt;
+  margin: 0 0 11pt 0;
+}
+h2 {
+  font-size: 12.5pt;
+  color: #312e81;
+  margin: 14pt 0 6pt 0;
+}
+h3 {
+  font-size: 10.8pt;
+  color: #334155;
+  margin: 11pt 0 4pt 0;
+}
+p {
+  margin: 0 0 7pt 0;
+}
+ul, ol {
+  margin: 4pt 0 8pt 16pt;
+  padding-left: 4pt;
+}
+li {
+  margin: 2pt 0;
+}
+blockquote {
+  border-left: 2.5pt solid #6366f1;
+  margin: 8pt 0;
+  padding: 5pt 10pt;
+  color: #475569;
+  background-color: #f8fafc;
+}
+code {
+  font-family: monospace;
+  font-size: 9pt;
+  background-color: #f1f5f9;
+  padding: 1pt 3pt;
+  border-radius: 2pt;
+}
+pre {
+  font-family: monospace;
+  font-size: 8.8pt;
+  background-color: #f8fafc;
+  border: 0.6pt solid #cbd5e1;
+  padding: 7pt 9pt;
+  margin: 7pt 0;
+  white-space: pre-wrap;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 8pt 0 12pt 0;
+}
+th, td {
+  border: 0.6pt solid #cbd5e1;
+  padding: 4.5pt 6pt;
+  text-align: left;
+  vertical-align: top;
+  font-size: 9.2pt;
+}
+th {
+  background-color: #f1f5f9;
+  color: #0f172a;
+  font-weight: bold;
+}
+hr {
+  border: 0;
+  border-top: 0.75pt solid #cbd5e1;
+  margin: 10pt 0;
+}
+.todo {
+  background-color: #fef3c7;
+  color: #92400e;
+  padding: 0.5pt 3pt;
+  border-radius: 2pt;
+  font-weight: bold;
+}
+"""
+
+
+def export_markdown_to_pdf(title: str, markdown_text: str) -> bytes:
+    """Render Markdown draft content into a formatted multi-page A4 PDF."""
+    normalized = (markdown_text or "").replace("\r\n", "\n")
+    body_html = _PDF_MARKDOWN.render(normalized)
+    body_html = re.sub(
+        r"\[DA COMPLETARE:\s*([^\]<\n]+)\]",
+        lambda m: f'<span class="todo">[DA COMPLETARE: {m.group(1)}]</span>',
+        body_html,
+    )
+
+    clean_title = " ".join((title or "").split()).strip()
+    title_block = ""
+    if clean_title:
+        first_line = next((ln.strip() for ln in normalized.splitlines() if ln.strip()), "")
+        m_h1 = re.match(r"^#\s+(.+)$", first_line)
+        if not (m_h1 and " ".join(m_h1.group(1).split()).casefold() == clean_title.casefold()):
+            title_block = f"<h1>{html.escape(clean_title)}</h1>"
+
+    full_html = (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        f"<style>{_PDF_STYLE}</style></head><body>{title_block}{body_html}</body></html>"
+    )
+
+    story = pymupdf.Story(html=full_html)
+    mem = io.BytesIO()
+    writer = pymupdf.DocumentWriter(mem)
+    mediabox = pymupdf.paper_rect("a4")
+    where = mediabox + (48, 50, -48, -54)
+    more = 1
+    while more:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+    writer.close()
+
+    pdf_bytes = mem.getvalue()
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        total = len(doc)
+        if total > 1:
+            font = pymupdf.Font("helv")
+            for idx, page in enumerate(doc, start=1):
+                footer = f"Pagina {idx} di {total}"
+                tw = pymupdf.TextWriter(page.rect)
+                fw = font.text_length(footer, fontsize=8.5)
+                x = (page.rect.width - fw) / 2
+                y = page.rect.height - 26
+                tw.append((x, y), footer, font=font, fontsize=8.5)
+                tw.write_text(page, color=(0.45, 0.48, 0.54))
+            return doc.tobytes(garbage=3, deflate=True)
+        return pdf_bytes
+    finally:
+        doc.close()
+

@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="880" viewBox="0 0 1320 880" role="img" aria-labelledby="title description">
+  <title id="title">Flusso dell'agente Indice: Orchestratore, Tool e Verifica</title>
+  <desc id="description">Il messaggio dell'utente entra nell'orchestratore che valuta i documenti nel contesto e decide se attivare i tool abilitati Ricerca web e Retrieval. Le fonti raccolte entrano nel contesto con prefisso cacheabile, Gemini genera in streaming e il verificatore controlla ogni citazione prima di salvare in SQLite.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3b6ea5"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1320" height="880" rx="20" fill="#f4f7fb"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <!-- Header -->
+    <text x="40" y="56" font-size="32" font-weight="700" fill="#132238">Come funziona l'agente Indice</text>
+    <text x="40" y="84" font-size="15.5" font-weight="400" fill="#475569">Flusso decisionale dell'orchestratore, gestione dei tool, assemblaggio del contesto e verifica delle citazioni.</text>
+
+    <!-- Main vertical pipeline connectors -->
+    <g fill="none" stroke="#3b6ea5" stroke-width="2.2">
+      <path d="M250 206 V236" marker-end="url(#arrow)"/>
+      <path d="M250 356 V394" marker-end="url(#arrow)"/>
+      <path d="M250 524 V562" marker-end="url(#arrow)"/>
+      <path d="M250 692 V728" marker-end="url(#arrow)"/>
+      <!-- Orchestrator <-> Tools -->
+      <path d="M462 280 H514" marker-end="url(#arrow)"/>
+      <path d="M514 452 H468" marker-end="url(#arrow)"/>
+    </g>
+    <!-- Dashed feedback / output connectors -->
+    <g fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="5 4">
+      <path d="M462 628 H514" marker-end="url(#arrow-muted)"/>
+      <path d="M462 786 H514" marker-end="url(#arrow-muted)"/>
+    </g>
+
+    <!-- Connector labels -->
+    <text x="470" y="270" font-size="11.5" font-weight="600" fill="#2b5888">attiva</text>
+    <text x="471" y="442" font-size="11.5" font-weight="600" fill="#2b5888">fonti</text>
+
+    <!-- Step 1 -->
+    <rect x="40" y="114" width="422" height="92" rx="12" fill="#ffffff" stroke="#cbd8e6" stroke-width="1.4"/>
+    <text x="62" y="140" font-size="12" font-weight="700" fill="#275d90" letter-spacing="0.6">1 · INGRESSO DEL TURNO</text>
+    <text x="62" y="166" font-size="20" font-weight="700" fill="#132238">Messaggio utente e Contesto</text>
+    <text x="62" y="190" font-size="14" fill="#475569">Domanda, documenti in Contesto, modello, livello e bozza eventuale</text>
+
+    <!-- Step 2 -->
+    <rect x="40" y="242" width="422" height="114" rx="12" fill="#e8f1fc" stroke="#9fc0e6" stroke-width="1.6"/>
+    <text x="62" y="268" font-size="12" font-weight="700" fill="#1e4e82" letter-spacing="0.6">2 · ORCHESTRATORE</text>
+    <text x="62" y="294" font-size="20" font-weight="700" fill="#132238">Pianifica i tool abilitati</text>
+    <text x="62" y="318" font-size="14" fill="#334155">Valuta se servono Web o Retrieval rispetto ai file nel Contesto</text>
+    <text x="62" y="339" font-size="13.5" fill="#475569">Usa Gemini (livello Basso) o fallback locale se offline</text>
+
+    <!-- Step 3 -->
+    <rect x="40" y="400" width="422" height="124" rx="12" fill="#ffffff" stroke="#cbd8e6" stroke-width="1.4"/>
+    <text x="62" y="426" font-size="12" font-weight="700" fill="#275d90" letter-spacing="0.6">3 · ASSEMBLAGGIO CONTESTO + CACHE</text>
+    <text x="62" y="452" font-size="20" font-weight="700" fill="#132238">Prompt ordinato per cache implicita</text>
+    <text x="62" y="476" font-size="14" fill="#475569">Prefisso fisso: Prompt di sistema + allegati PDF/immagini + catalogo</text>
+    <text x="62" y="498" font-size="14" fill="#475569">Coda del turno: cronologia, bozza, fonti web e passaggi estratti</text>
+
+    <!-- Step 4 -->
+    <rect x="40" y="568" width="422" height="124" rx="12" fill="#ffffff" stroke="#cbd8e6" stroke-width="1.4"/>
+    <text x="62" y="594" font-size="12" font-weight="700" fill="#275d90" letter-spacing="0.6">4 · GENERAZIONE E VERIFICA</text>
+    <text x="62" y="620" font-size="20" font-weight="700" fill="#132238">Streaming Gemini e controllo citazioni</text>
+    <text x="62" y="644" font-size="14" fill="#475569">Hydrogen o Neon genera JSON strutturato con anteprima in diretta</text>
+    <text x="62" y="666" font-size="14" fill="#475569">Verifica di [sID], [wID] e citazioni letterali (max 1 retry automatico)</text>
+
+    <!-- Step 5 -->
+    <rect x="40" y="734" width="422" height="106" rx="12" fill="#ebf7f2" stroke="#a6d6c0" stroke-width="1.5"/>
+    <text x="62" y="760" font-size="12" font-weight="700" fill="#0f6b4e" letter-spacing="0.6">5 · RISULTATO E PERSISTENZA</text>
+    <text x="62" y="786" font-size="20" font-weight="700" fill="#132238">Risposta verificata e salvataggio</text>
+    <text x="62" y="810" font-size="14" fill="#334155">Citazioni [1] in linea + 1 badge/documento, Fonti web, Bozze, SQLite</text>
+
+    <!-- Right Column Top: Tools Panel -->
+    <rect x="520" y="114" width="760" height="442" rx="14" fill="#ffffff" stroke="#cbd8e6" stroke-width="1.4"/>
+    <text x="546" y="150" font-size="22" font-weight="700" fill="#132238">Componente Tool (abilitabili in Configurazione o in chat)</text>
+    <text x="546" y="176" font-size="14.5" fill="#475569">L'orchestratore può chiamare solo i tool abilitati dall'utente; il controllo finale resta trasparente in Dettagli.</text>
+
+    <!-- Web Search Card -->
+    <rect x="546" y="196" width="708" height="132" rx="10" fill="#f7fafe" stroke="#b9d1eb" stroke-width="1.2"/>
+    <rect x="564" y="212" width="112" height="24" rx="12" fill="#dceafa"/>
+    <text x="620" y="228" font-size="11.5" font-weight="700" text-anchor="middle" fill="#1e4e82">TOOL ATTIVO</text>
+    <text x="688" y="229" font-size="17" font-weight="700" fill="#132238">Ricerca web (Google Search via Gemini o Tavily)</text>
+    <text x="564" y="256" font-size="13.8" fill="#334155">• Provider nativo: Google Search con la chiave Gemini già configurata (nessun account extra).</text>
+    <text x="564" y="278" font-size="13.8" fill="#334155">• Provider opzionale: Tavily (chiave tvly- in Integrazioni) con validazione e test connessione.</text>
+    <text x="564" y="300" font-size="13.8" fill="#334155">• Query mirate senza dati riservati → fino a 8 fonti validate [Web N] ed errori visibili in chat.</text>
+
+    <!-- Retrieval Card -->
+    <rect x="546" y="344" width="708" height="192" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <rect x="564" y="360" width="142" height="24" rx="12" fill="#d1fae5"/>
+    <text x="635" y="376" font-size="11.5" font-weight="700" text-anchor="middle" fill="#065f46">TOOL ATTIVO</text>
+    <text x="718" y="377" font-size="17" font-weight="700" fill="#132238">Retrieval su cartelle locali (Agentico Veloce)</text>
+    <text x="564" y="404" font-size="13.8" fill="#334155">• Indicizzazione leggera in background con SQLite FTS5 + TOC dei capitoli senza copiare file.</text>
+    <text x="564" y="426" font-size="13.8" fill="#334155">• Esplorazione progressiva fino a 4 iterazioni; solo catalogo e pagine lette entrano nel turno.</text>
+    <text x="564" y="452" font-size="13.5" font-weight="600" fill="#1e4e82">Loop agentico veloce (micro-tool progressivi):</text>
+    <!-- 4 micro-tool pills -->
+    <rect x="564" y="466" width="156" height="32" rx="7" fill="#e8f1fc" stroke="#9fc0e6"/>
+    <text x="642" y="486" font-size="12.5" font-weight="650" text-anchor="middle" fill="#1e3a5f">1. browse_library</text>
+    <rect x="734" y="466" width="150" height="32" rx="7" fill="#e8f1fc" stroke="#9fc0e6"/>
+    <text x="809" y="486" font-size="12.5" font-weight="650" text-anchor="middle" fill="#1e3a5f">2. get_outline</text>
+    <rect x="898" y="466" width="154" height="32" rx="7" fill="#e8f1fc" stroke="#9fc0e6"/>
+    <text x="975" y="486" font-size="12.5" font-weight="650" text-anchor="middle" fill="#1e3a5f">3. search_text</text>
+    <rect x="1066" y="466" width="166" height="32" rx="7" fill="#e8f1fc" stroke="#9fc0e6"/>
+    <text x="1149" y="486" font-size="12.5" font-weight="650" text-anchor="middle" fill="#1e3a5f">4. read_pages</text>
+    <text x="564" y="520" font-size="12.8" fill="#475569">PDF scansionati: letti visivamente via multimodalità Gemini; ricerca lessicale completa con futuro OCR.</text>
+
+    <!-- Right Column Bottom: Outputs, Voice & Roadmap -->
+    <rect x="520" y="578" width="760" height="262" rx="14" fill="#ffffff" stroke="#cbd8e6" stroke-width="1.4"/>
+    <text x="546" y="614" font-size="22" font-weight="700" fill="#132238">Output, Modalità speciali e Roadmap</text>
+    <line x1="546" y1="630" x2="1254" y2="630" stroke="#e2e8f0" stroke-width="1.2"/>
+
+    <text x="546" y="660" font-size="15.5" font-weight="700" fill="#132238">Redazione modelli e Bozze DOCX</text>
+    <text x="546" y="682" font-size="13.5" fill="#475569">6 modelli legali + esempi, editor affiancato, Affina in chat, export/archiviazione Word.</text>
+
+    <text x="914" y="660" font-size="15.5" font-weight="700" fill="#132238">Tabelle CSV, Grafici e Timeline</text>
+    <text x="914" y="682" font-size="13.5" fill="#475569">Strutturazione automatica per confronti e scadenze cronologiche.</text>
+
+    <text x="546" y="726" font-size="15.5" font-weight="700" fill="#132238">Modalità Vocale (Gemini Live)</text>
+    <text x="546" y="748" font-size="13.5" fill="#475569">Avvio immediato con un click; audio bidirezionale e ricerca passaggi nel Contesto.</text>
+
+    <text x="914" y="726" font-size="15.5" font-weight="700" fill="#132238">Roadmap prossima</text>
+    <text x="914" y="748" font-size="13.5" fill="#475569">1) OCR opzionale PDF scansionati · 2) Modalità ricerca approfondita su grandi archivi.</text>
+
+    <rect x="546" y="772" width="708" height="46" rx="8" fill="#f1f5f9"/>
+    <text x="562" y="800" font-size="13" fill="#334155">Privacy locale: pratiche, chat, originali e chiavi API restano in .indice/indice.sqlite3; tema Chiaro/Scuro configurabile in Configurazione.</text>
+  </g>
+</svg>

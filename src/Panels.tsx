@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -12,11 +12,12 @@ import {
   FolderPlus,
   FolderSearch,
   KeyRound,
-  Paperclip,
+  Monitor,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  StickyNote,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -26,42 +27,19 @@ import {
   type Config,
   type Folder as FolderItem,
   type Session,
-  type Source,
   type Studio,
   type Template,
 } from "./types";
 import { ConfirmModal, Modal, Picker } from "./ui";
+import { WebCredentials } from "./WebSearch";
+import { THEMES, type ThemePreference } from "./Theme";
 
-const previews = [
-  [
-    "Tabular Review Multi-Documento",
-    "Griglia comparativa stile Legora su decine di contratti con citazione verificata per singola cella.",
-  ],
-  [
-    "Word Add-in & Redlining Playbook",
-    "Revisione diretta in Microsoft Word rispetto ai playbook e posizioni di fallback dello studio.",
-  ],
-  [
-    "PostgreSQL / DMS (iManage, SharePoint)",
-    "Interrogazione in sola lettura di basi dati e sincronizzazione bidirezionale con i DMS legali.",
-  ],
-  [
-    "Document AI (OCR)",
-    "OCR ad alta precisione dei PDF scansionati con mantenimento delle coordinate per l'evidenziazione.",
-  ],
-  [
-    "Ricerca web & Banche dati normative",
-    "Verifica esterna con indirizzo, data della fonte, Normattiva e giurisprudenza aggiornata.",
-  ],
-  [
-    "GraphRAG",
-    "Mappatura delle relazioni tra società, persone, atti modificativi, clausole e scadenze.",
-  ],
-  [
-    "Gemini 3.8 Live",
-    "Conversazione vocale bidirezionale con l’assistente e gestione delle interruzioni.",
-  ],
-];
+const TOOL_DESC: Record<string, string> = {
+  retrieval:
+    "Consente all'orchestratore di esplorare progressivamente le cartelle dell'area Retrieval (catalogo, indice, ricerca testo full-text FTS5 e lettura pagine mirate).",
+  web:
+    "Consente all'orchestratore di cercare automaticamente sul web (con Google Search tramite Gemini o Tavily) e aggiungere le fonti trovate nel contesto.",
+};
 
 const CATEGORIES = [
   "Corrispondenza",
@@ -72,36 +50,60 @@ const CATEGORIES = [
   "Generale",
 ];
 
-function categorySlug(cat: string) {
-  const c = (cat || "Generale").toLowerCase();
-  if (c.includes("corrisp")) return "cat-blue";
-  if (c.includes("contratt")) return "cat-emerald";
-  if (c.includes("contenz")) return "cat-crimson";
-  if (c.includes("parer")) return "cat-indigo";
-  if (c.includes("compl")) return "cat-amber";
-  return "cat-slate";
+export type SettingsTab = "Assistente" | "Strumenti" | "Integrazioni";
+
+function sameConfig(a: Config, b: Config) {
+  return (
+    a.prompt === b.prompt &&
+    a.model === b.model &&
+    a.level === b.level &&
+    a.tools.length === b.tools.length &&
+    a.tools.every((tool) => b.tools.includes(tool))
+  );
 }
 
 export function Settings({
   studio,
+  theme,
+  onThemeChange,
+  initialTab = "Assistente",
   done,
   close,
 }: {
   studio: Studio;
+  theme: ThemePreference;
+  onThemeChange: (value: string) => void;
+  initialTab?: SettingsTab;
   done: () => Promise<void>;
   close: () => void;
 }) {
   const [v, set] = useState<Config>(studio.settings),
-    [tab, setTab] = useState("Assistente"),
+    [tab, setTab] = useState<SettingsTab>(initialTab),
     [error, setError] = useState(""),
     [info, setInfo] = useState(""),
     [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  // Keep the form in sync with the server, but never discard unsaved edits.
+  const synced = useRef(studio.settings);
+  useEffect(() => {
+    const previous = synced.current;
+    synced.current = studio.settings;
+    if (studio.settings !== previous) {
+      set((current) => (sameConfig(current, previous) ? studio.settings : current));
+    }
+  }, [studio.settings]);
 
   const [apiKeyInput, setApiKeyInput] = useState(""),
     [showKey, setShowKey] = useState(false),
     [keyBusy, setKeyBusy] = useState(false);
 
   const patch = (x: Partial<Config>) => set((p) => ({ ...p, ...x }));
+  const saved = studio.settings;
+  const changed = !sameConfig(v, saved);
 
   async function save() {
     setBusy(true);
@@ -165,13 +167,14 @@ export function Settings({
           : "Non configurata (modalità locale)";
 
   return (
-    <Modal title="Configurazione" wide onClose={close}>
-      <div className="tabs">
-        {["Assistente", "Strumenti", "Orchestratore", "Integrazioni"].map((t) => (
+    <Modal title="Configurazione" description="Aspetto, connessione a Gemini e strumenti della chat." wide onClose={() => { if (!busy && !keyBusy) close(); }}>
+      <div className="tabs" role="group" aria-label="Sezioni di configurazione">
+        {(["Assistente", "Strumenti", "Integrazioni"] as SettingsTab[]).map((t) => (
           <button
             type="button"
             key={t}
             className={tab === t ? "on" : ""}
+            aria-pressed={tab === t}
             onClick={() => setTab(t)}
           >
             {t}
@@ -180,6 +183,13 @@ export function Settings({
       </div>
       {tab === "Assistente" && (
         <>
+          <section className="theme-setting" aria-labelledby="appearance-heading">
+            <div>
+              <h3 id="appearance-heading"><Monitor size={16} /> Aspetto</h3>
+              <p>La preferenza vale per questo browser.</p>
+            </div>
+            <Picker label="Tema dell’interfaccia" options={THEMES} value={theme} onChange={onThemeChange} />
+          </section>
           <div className="hero-key-box">
             <div className="key-head">
               <strong>
@@ -192,16 +202,15 @@ export function Settings({
               </span>
             </div>
             <p>
-              Inserisci e salva la chiave direttamente qui (conservata nel database
-              locale dell&apos;app, mai esposta al browser in chiaro). In assenza di
-              chiave l&apos;app opera in modalità estrattiva locale.
+              La chiave viene salvata nel database locale. Senza chiave, Indice
+              risponde con estratti dei documenti della pratica.
             </p>
             <div className="key-row">
               <div className="key-input-wrap">
                 <input
                   type={showKey ? "text" : "password"}
                   aria-label="Chiave API Gemini"
-                  placeholder="Incolla chiave API Gemini (es. AIza...)"
+                  placeholder="Incolla la chiave"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
                 />
@@ -241,7 +250,7 @@ export function Settings({
                 </button>
               )}
             </div>
-            {info && <p className="info-msg">{info}</p>}
+            {info && <p className="info-msg" role="status">{info}</p>}
           </div>
 
           <label>
@@ -277,89 +286,42 @@ export function Settings({
       {tab === "Strumenti" && (
         <>
           <p className="muted">
-            Strumenti disponibili all’assistente e all&apos;orchestratore per i
-            prossimi messaggi.
+            Strumenti a disposizione dell&apos;orchestratore per decidere come rispondere ai prossimi messaggi.
+            Gli stessi interruttori sono sotto il compositore: valgono per <strong>tutte</strong> le pratiche e
+            conversazioni, non solo per quella aperta.
           </p>
           {Object.entries(studio.tools).map(([k, l]) => (
-            <label className="check-row" key={k}>
-              <span>{l}</span>
-              <input
-                type="checkbox"
-                className="switch"
-                checked={v.tools.includes(k)}
-                onChange={(e) =>
-                  patch({
-                    tools: e.target.checked
-                      ? [...v.tools, k]
-                      : v.tools.filter((t) => t !== k),
-                  })
-                }
-              />
-            </label>
+            <div className="tool-row" key={k}>
+              <label className="check-row">
+                <span>{l}</span>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={v.tools.includes(k)}
+                  onChange={(e) =>
+                    patch({
+                      tools: e.target.checked
+                        ? [...v.tools, k]
+                        : v.tools.filter((t) => t !== k),
+                    })
+                  }
+                />
+              </label>
+              {TOOL_DESC[k] && <p className="tool-desc">{TOOL_DESC[k]}</p>}
+              {k === "web" && v.tools.includes("web") && !studio.webSearch.configured && (
+                <p className="tool-hint">
+                  Ricerca web non pronta: configura Gemini o una chiave Tavily.{" "}
+                  <button type="button" className="text-btn" onClick={() => setTab("Integrazioni")}>
+                    Configura integrazione web
+                  </button>
+                </p>
+              )}
+            </div>
           ))}
-          <label className="check-row">
-            <span>Ricerca semantica</span>
-            <input
-              type="checkbox"
-              className="switch"
-              checked={v.semantic}
-              onChange={(e) => patch({ semantic: e.target.checked })}
-            />
-          </label>
-          <p className="muted">
-            Con una chiave attiva, la ricerca semantica invia i passaggi della
-            pratica a Gemini Embedding per l’indicizzazione. I vettori sono
-            salvati sul computer.
-          </p>
         </>
       )}
-      {tab === "Orchestratore" && (
-        <div className="blueprint-grid">
-          <p className="muted">
-            L&apos;orchestratore analizza ogni richiesta, la scompone in più
-            sotto-ricerche parallele (es. clausola esatta + riassunto documento +
-            celle Excel + concetto semantico) e attiva le skill legali pertinenti.
-          </p>
-          <h3>Tools di retrieval ed esecuzione</h3>
-          <div className="blueprint-list two-col">
-            {studio.agentBlueprint?.tools.map((tool) => (
-              <div className="blueprint-card" key={tool.id}>
-                <div className="blueprint-top">
-                  <strong>{tool.name}</strong>
-                  <small>{tool.category}</small>
-                </div>
-                <p>{tool.desc}</p>
-              </div>
-            ))}
-          </div>
-          <h3>Skills modulari attive</h3>
-          <div className="blueprint-list two-col">
-            {studio.agentBlueprint?.skills.map((skill) => (
-              <div className="blueprint-card" key={skill.id}>
-                <div className="blueprint-top">
-                  <strong>
-                    <Sparkles size={13} /> {skill.name}
-                  </strong>
-                  <small>{skill.trigger}</small>
-                </div>
-                <p>{skill.desc}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
       {tab === "Integrazioni" && (
-        <div className="integration-grid">
-          {previews.map(([name, desc]) => (
-            <section className="blueprint-card" key={name}>
-              <div className="blueprint-top">
-                <strong>{name}</strong>
-                <small>Anteprima</small>
-              </div>
-              <p>{desc}</p>
-            </section>
-          ))}
-        </div>
+        <WebCredentials status={studio.webSearch} refresh={done} />
       )}
       {error && <p role="alert">{error}</p>}
       {(tab === "Assistente" || tab === "Strumenti") && (
@@ -367,7 +329,7 @@ export function Settings({
           <button
             type="button"
             className="primary"
-            disabled={busy || !v.prompt.trim()}
+            disabled={busy || !changed || !v.prompt.trim()}
             onClick={() => void save()}
           >
             Salva configurazione
@@ -387,13 +349,27 @@ const emptyTemplate: Template = {
   fields: "",
   instructions: "",
   category: "Generale",
-  tone: "Professionale chiaro",
-  audience: "Cliente",
-  jurisdiction: "Diritto italiano",
-  output_format: "Documento strutturato",
+  tone: "",
+  audience: "",
+  jurisdiction: "",
+  output_format: "",
   clause_rules: "",
   custom_attrs: [],
   examples: [],
+};
+
+type AnalyzedTemplateResponse = {
+  template: Template;
+  mode: "gemini" | "local";
+  sourceName: string;
+  canAttachAsExample: boolean;
+};
+
+type PendingTemplateFile = {
+  key: string;
+  file: File;
+  notes: string;
+  fromAi?: boolean;
 };
 
 export function DocumentModels({
@@ -403,7 +379,7 @@ export function DocumentModels({
   close,
 }: {
   studio: Studio;
-  useTemplate: (t: Template) => void;
+  useTemplate?: (t: Template) => void;
   refresh: () => Promise<void>;
   close: () => void;
 }) {
@@ -411,13 +387,26 @@ export function DocumentModels({
     [categoryFilter, setCategoryFilter] = useState("Tutti"),
     [searchQ, setSearchQ] = useState(""),
     [error, setError] = useState(""),
+    [importInfo, setImportInfo] = useState(""),
     [busy, setBusy] = useState(false),
+    [analyzing, setAnalyzing] = useState(false),
     [confirmDelete, setConfirmDelete] = useState<Template | null>(null),
-    [exTitle, setExTitle] = useState(""),
-    [exText, setExText] = useState(""),
-    [exNotes, setExNotes] = useState(""),
     [exFileNotes, setExFileNotes] = useState(""),
-    [exMode, setExMode] = useState<"none" | "file" | "text">("none");
+    [showAttachFile, setShowAttachFile] = useState(false),
+    [pendingFiles, setPendingFiles] = useState<PendingTemplateFile[]>([]);
+  const toolbarImportRef = useRef<HTMLInputElement>(null);
+  const formImportRef = useRef<HTMLInputElement>(null);
+
+  const availableCategories = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...CATEGORIES,
+          ...studio.templates.map((t) => t.category || "Generale").filter(Boolean),
+        ]),
+      ),
+    [studio.templates],
+  );
 
   const visibleTemplates = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -432,6 +421,15 @@ export function DocumentModels({
       );
     });
   }, [studio.templates, categoryFilter, searchQ]);
+
+  function resetEditorState() {
+    set(null);
+    setError("");
+    setImportInfo("");
+    setShowAttachFile(false);
+    setExFileNotes("");
+    setPendingFiles([]);
+  }
 
   async function persistEditing(): Promise<Template | null> {
     if (!editing) return null;
@@ -452,77 +450,115 @@ export function DocumentModels({
     if (!editing) return;
     setBusy(true);
     setError("");
+    let currentTemplate: Template | null = null;
+    let remaining = [...pendingFiles];
+    let uploaded = 0;
     try {
-      await persistEditing();
-      set(null);
-      setExMode("none");
+      currentTemplate = await persistEditing();
+      if (currentTemplate?.id && remaining.length > 0) {
+        for (const item of remaining) {
+          const fd = new FormData();
+          fd.set("file", item.file);
+          fd.set("notes", item.notes);
+          currentTemplate = await api<Template>(
+            `/templates/${currentTemplate.id}/examples/file`,
+            "POST",
+            fd,
+          );
+          uploaded += 1;
+        }
+        remaining = [];
+        await refresh();
+      }
+      resetEditorState();
     } catch (e) {
+      if (currentTemplate?.id) {
+        set((prev) =>
+          prev
+            ? {
+                ...prev,
+                id: currentTemplate!.id,
+                version: currentTemplate!.version,
+                examples: currentTemplate!.examples,
+              }
+            : currentTemplate,
+        );
+        if (uploaded > 0) {
+          setPendingFiles(remaining.slice(uploaded));
+        }
+        await refresh();
+      }
       setError(err(e));
     } finally {
       setBusy(false);
     }
   }
 
-  async function ensureSavedId(): Promise<number | null> {
-    if (!editing) return null;
-    if (editing.id) return editing.id;
-    if (!editing.name.trim()) {
-      setError("Inserisci prima il nome del modello.");
-      return null;
-    }
-    const saved = await persistEditing();
-    if (saved) set(saved);
-    return saved?.id || null;
-  }
-
-  async function attachExampleFile(file: File) {
-    setBusy(true);
+  async function analyzeFromFile(file: File) {
+    setAnalyzing(true);
     setError("");
+    setImportInfo("");
     try {
-      const tid = await ensureSavedId();
-      if (!tid) return;
       const fd = new FormData();
       fd.set("file", file);
-      fd.set("notes", exFileNotes);
-      const updated = await api<Template>(
-        `/templates/${tid}/examples/file`,
+      const r = await api<AnalyzedTemplateResponse>(
+        "/templates/analyze-document",
         "POST",
         fd,
       );
-      set(updated);
-      setExFileNotes("");
-      setExMode("none");
-      await refresh();
+      set((prev) => ({
+        ...emptyTemplate,
+        ...r.template,
+        id: prev?.id || 0,
+        version: prev?.version || 0,
+        examples: prev?.examples || [],
+      }));
+      setShowAttachFile(false);
+      if (r.canAttachAsExample) {
+        setPendingFiles((prev) => [
+          ...prev.filter((item) => !item.fromAi),
+          {
+            key: crypto.randomUUID(),
+            file,
+            notes: "Documento di origine del modello",
+            fromAi: true,
+          },
+        ]);
+      } else {
+        setPendingFiles((prev) => prev.filter((item) => !item.fromAi));
+      }
+      setImportInfo(
+        r.mode === "gemini"
+          ? `Campi precompilati da «${r.sourceName}»` +
+              (r.canAttachAsExample
+                ? " — file aggiunto in fondo tra i File di riferimento (puoi rimuoverlo prima di salvare)."
+                : ". Verifica o modifica i campi e poi salva.")
+          : `Campi preliminari estratti localmente da «${r.sourceName}»` +
+              (r.canAttachAsExample
+                ? " — file aggiunto in fondo tra i File di riferimento (puoi rimuoverlo prima di salvare)."
+                : ". Completa i dettagli e clicca Salva modello."),
+      );
     } catch (e) {
       setError(err(e));
     } finally {
-      setBusy(false);
+      setAnalyzing(false);
+      if (toolbarImportRef.current) toolbarImportRef.current.value = "";
+      if (formImportRef.current) formImportRef.current.value = "";
     }
   }
 
-  async function attachExampleText() {
-    if (!exTitle.trim() || !exText.trim()) return;
-    setBusy(true);
+  function addPendingFile(file: File) {
     setError("");
-    try {
-      const tid = await ensureSavedId();
-      if (!tid) return;
-      const updated = await api<Template>(`/templates/${tid}/examples/text`, "POST", {
-        name: exTitle,
-        text: exText,
-        notes: exNotes,
-      });
-      set(updated);
-      setExTitle("");
-      setExText("");
-      setExNotes("");
-      setExMode("none");
-      await refresh();
-    } catch (e) {
-      setError(err(e));
-    } finally {
-      setBusy(false);
-    }
+    setPendingFiles((prev) => [
+      ...prev,
+      {
+        key: crypto.randomUUID(),
+        file,
+        notes: exFileNotes.trim(),
+      },
+    ]);
+    setExFileNotes("");
+    setShowAttachFile(false);
   }
 
   async function removeExample(eid: number) {
@@ -534,7 +570,9 @@ export function DocumentModels({
         `/templates/${editing.id}/examples/${eid}`,
         "DELETE",
       );
-      set(updated);
+      set((prev) =>
+        prev ? { ...prev, examples: updated.examples } : updated,
+      );
       await refresh();
     } catch (e) {
       setError(err(e));
@@ -567,8 +605,9 @@ export function DocumentModels({
               : "Nuovo modello di documento"
             : "Modelli di documenti"
         }
+        description={editing ? undefined : "Scegli un modello per la chat, importane uno da documento o aggiorna quelli dello studio."}
         wide
-        onClose={close}
+        onClose={() => { if (!busy && !analyzing) close(); }}
       >
         {editing ? (
           <form
@@ -577,6 +616,174 @@ export function DocumentModels({
               void save();
             }}
           >
+            <div className="model-files-panel">
+              <div className="subsection-head">
+                <span className="field-label">File del modello (opzionale)</span>
+              </div>
+              <div className="model-file-actions-grid">
+                <div className="model-action-card ai">
+                  <div className="model-action-head">
+                    <span className="model-import-icon" aria-hidden="true">
+                      <Sparkles size={15} />
+                    </span>
+                    <strong>1. Compila i campi con l&apos;AI</strong>
+                  </div>
+                  <p>
+                    {editing.id
+                      ? "Carica un documento: l'AI rigenera i campi qui sotto (rivedibili) e allega il file."
+                      : "Carica un documento esistente: l'AI riempie automaticamente i campi qui sotto (sezioni, dati richiesti, istruzioni) e allega il file."}
+                  </p>
+                  <button
+                    type="button"
+                    className="outline"
+                    disabled={busy || analyzing}
+                    onClick={() => formImportRef.current?.click()}
+                  >
+                    <Sparkles size={14} />
+                    {analyzing ? "Analisi in corso…" : "Genera struttura da file…"}
+                  </button>
+                  <input
+                    ref={formImportRef}
+                    type="file"
+                    hidden
+                    aria-label="Genera struttura del modello da file con AI"
+                    accept=".pdf,.docx,.eml,.xlsx,.csv,.txt,.md,.png,.jpg,.jpeg"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void analyzeFromFile(f);
+                    }}
+                  />
+                </div>
+
+                <div className="model-action-card">
+                  <div className="model-action-head">
+                    <span className="model-import-icon" aria-hidden="true">
+                      <Upload size={15} />
+                    </span>
+                    <strong>2. Allega solo il file di base</strong>
+                  </div>
+                  <p>
+                    Non modifica i campi qui sotto. Usalo per aggiungere un fac-simile di stile o il modulo PDF originale compilabile in chat.
+                  </p>
+                  <button
+                    type="button"
+                    className="outline"
+                    aria-expanded={showAttachFile}
+                    disabled={busy || analyzing}
+                    onClick={() => setShowAttachFile(!showAttachFile)}
+                  >
+                    <Upload size={14} />
+                    Allega fac-simile o PDF…
+                  </button>
+                </div>
+              </div>
+
+              {showAttachFile && (
+                <div className="subtle-box example-box">
+                  <label>
+                    Nota su cosa trarre spunto (opzionale)
+                    <input
+                      placeholder="Es. Usa l'intestazione formale e la clausola risolutiva"
+                      value={exFileNotes}
+                      onChange={(e) => setExFileNotes(e.target.value)}
+                    />
+                  </label>
+                  <label className="file-drop compact-drop">
+                    <Upload size={18} />
+                    <span>Seleziona un fac-simile o un modulo PDF (PDF, DOCX, EML, TXT, MD, CSV, XLSX)</span>
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.eml,.txt,.md,.csv,.xlsx"
+                      disabled={busy}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) addPendingFile(f);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {importInfo && <p className="info-msg" role="status">{importInfo}</p>}
+
+              <div className="model-files-list">
+                <div className="model-files-list-head">
+                  <span>
+                    File allegati ({(editing.examples?.length || 0) + pendingFiles.length})
+                  </span>
+                </div>
+                {(editing.examples || []).map((ex) => (
+                  <div className="example-item" key={ex.id}>
+                    <div>
+                      <div className="example-title-row">
+                        <strong>{ex.name}</strong>
+                        {ex.mime === "application/pdf" && (
+                          <span className="status-pill risk-low">
+                            PDF compilabile
+                          </span>
+                        )}
+                      </div>
+                      {ex.notes && <small>{ex.notes}</small>}
+                      <p>{ex.preview}{ex.length > 280 ? "…" : ""}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={"Rimuovi esempio " + ex.name}
+                      disabled={busy}
+                      onClick={() => void removeExample(ex.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))}
+
+                {pendingFiles.map((pf) => {
+                  const isPdf = pf.file.name.toLowerCase().endsWith(".pdf");
+                  return (
+                    <div className="example-item example-item-pending" key={pf.key}>
+                      <div>
+                        <div className="example-title-row">
+                          <strong>{pf.file.name}</strong>
+                          <span className="example-badges">
+                            {isPdf && (
+                              <span className="status-pill risk-low">
+                                PDF compilabile
+                              </span>
+                            )}
+                            <span className="pending-file-tag">
+                              Salvato con il modello
+                            </span>
+                          </span>
+                        </div>
+                        {pf.notes && <small>{pf.notes}</small>}
+                        <p>Verrà allegato al modello quando clicchi Salva modello.</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={"Rimuovi file in coda " + pf.file.name}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingFiles((prev) =>
+                            prev.filter((item) => item.key !== pf.key),
+                          )
+                        }
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {!(editing.examples?.length || 0) && !pendingFiles.length && !showAttachFile && (
+                  <p className="muted compact">Nessun file allegato.</p>
+                )}
+              </div>
+            </div>
+
+            <div className="model-section-title">Identità del modello</div>
             <div className="pair">
               <label>
                 Nome
@@ -614,6 +821,7 @@ export function DocumentModels({
               <label>
                 Tono e registro
                 <input
+                  placeholder="Opzionale"
                   value={editing.tone || ""}
                   onChange={(e) => set({ ...editing, tone: e.target.value })}
                 />
@@ -621,6 +829,7 @@ export function DocumentModels({
               <label>
                 Destinatario tipico
                 <input
+                  placeholder="Opzionale"
                   value={editing.audience || ""}
                   onChange={(e) => set({ ...editing, audience: e.target.value })}
                 />
@@ -631,6 +840,7 @@ export function DocumentModels({
               <label>
                 Giurisdizione / Riferimento normativo
                 <input
+                  placeholder="Opzionale"
                   value={editing.jurisdiction || ""}
                   onChange={(e) => set({ ...editing, jurisdiction: e.target.value })}
                 />
@@ -638,12 +848,14 @@ export function DocumentModels({
               <label>
                 Formato di resa
                 <input
+                  placeholder="Opzionale"
                   value={editing.output_format || ""}
                   onChange={(e) => set({ ...editing, output_format: e.target.value })}
                 />
               </label>
             </div>
 
+            <div className="model-section-title">Struttura e istruzioni per la chat</div>
             <label>
               Sezioni, una per riga
               <textarea
@@ -736,154 +948,61 @@ export function DocumentModels({
               ))}
             </div>
 
-            <div className="model-subsection">
-              <div className="subsection-head">
-                <span className="field-label">
-                  Esempi di riferimento allegati ({editing.examples?.length || 0})
-                </span>
-                <div className="inline-actions">
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => setExMode(exMode === "file" ? "none" : "file")}
-                  >
-                    <Upload size={13} />
-                    Allega file
-                  </button>
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => setExMode(exMode === "text" ? "none" : "text")}
-                  >
-                    <Paperclip size={13} />
-                    Incolla testo
-                  </button>
-                </div>
-              </div>
-              <p className="muted">
-                Il modello trae spunto da questi esempi per struttura, stile e
-                formule legali, compilando però i dati reali dalla pratica e dalla
-                chat.
-              </p>
-
-              {(editing.examples || []).map((ex) => (
-                <div className="example-item" key={ex.id}>
-                  <div>
-                    <strong>{ex.name}</strong>
-                    {ex.notes && <small>{ex.notes}</small>}
-                    <p>{ex.preview}{ex.length > 280 ? "…" : ""}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label={"Rimuovi esempio " + ex.name}
-                    disabled={busy}
-                    onClick={() => void removeExample(ex.id)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
-
-              {exMode === "file" && (
-                <div className="subtle-box example-box">
-                  <label>
-                    Nota su cosa trarre spunto (opzionale)
-                    <input
-                      placeholder="Es. Usa l'intestazione formale e la clausola risolutiva"
-                      value={exFileNotes}
-                      onChange={(e) => setExFileNotes(e.target.value)}
-                    />
-                  </label>
-                  <label className="file-drop compact-drop">
-                    <Upload size={18} />
-                    <span>Seleziona PDF, DOCX, TXT, MD o XLSX di esempio</span>
-                    <input
-                      type="file"
-                      accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
-                      disabled={busy}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void attachExampleFile(f);
-                      }}
-                    />
-                  </label>
-                </div>
-              )}
-
-              {exMode === "text" && (
-                <div className="subtle-box example-box">
-                  <label>
-                    Titolo esempio
-                    <input
-                      placeholder="Es. Diffida tipo studio 2025"
-                      value={exTitle}
-                      onChange={(e) => setExTitle(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    Nota di utilizzo
-                    <input
-                      placeholder="Es. Imita il registro e la sequenza delle sezioni"
-                      value={exNotes}
-                      onChange={(e) => setExNotes(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    Testo di esempio
-                    <textarea
-                      rows={4}
-                      placeholder="Incolla qui un estratto o modello di riferimento…"
-                      value={exText}
-                      onChange={(e) => setExText(e.target.value)}
-                    />
-                  </label>
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="outline"
-                      disabled={busy || !exTitle.trim() || !exText.trim()}
-                      onClick={() => void attachExampleText()}
-                    >
-                      Salva esempio
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
             <footer className="actions">
               <button
                 type="button"
                 className="outline"
-                onClick={() => {
-                  set(null);
-                  setExMode("none");
-                }}
+                disabled={busy || analyzing}
+                onClick={resetEditorState}
               >
                 Indietro
               </button>
-              <button className="primary" disabled={busy || !editing.name.trim()}>
+              <button className="primary" disabled={busy || analyzing || !editing.name.trim()}>
                 Salva modello
               </button>
             </footer>
           </form>
         ) : (
           <>
-            <p className="muted">
-              Scegli uno standard del settore legale o crea un modello
-              personalizzato. In chat verrà compilato automaticamente con le fonti
-              della pratica e le tue indicazioni.
-            </p>
             <div className="models-toolbar">
               <button
                 type="button"
                 className="outline"
-                onClick={() => set({ ...emptyTemplate })}
+                disabled={analyzing}
+                title="Crea un modello vuoto da compilare manualmente"
+                onClick={() => {
+                  setError("");
+                  setImportInfo("");
+                  setPendingFiles([]);
+                  setExFileNotes("");
+                  setShowAttachFile(false);
+                  set({ ...emptyTemplate });
+                }}
               >
                 <Plus size={16} />
                 Nuovo modello
               </button>
+              <button
+                type="button"
+                className="outline"
+                disabled={analyzing}
+                title="Carica un documento esistente per generare automaticamente la struttura del modello con l'AI"
+                onClick={() => toolbarImportRef.current?.click()}
+              >
+                <Sparkles size={15} />
+                {analyzing ? "Analisi in corso…" : "Crea da documento"}
+              </button>
+              <input
+                ref={toolbarImportRef}
+                type="file"
+                hidden
+                aria-label="Crea modello da documento"
+                accept=".pdf,.docx,.eml,.xlsx,.csv,.txt,.md,.png,.jpg,.jpeg"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void analyzeFromFile(f);
+                }}
+              />
               <input
                 aria-label="Filtra modelli"
                 className="model-search"
@@ -892,12 +1011,13 @@ export function DocumentModels({
                 onChange={(e) => setSearchQ(e.target.value)}
               />
             </div>
-            <div className="category-pills">
-              {["Tutti", ...CATEGORIES].map((cat) => (
+            <div className="category-pills" role="group" aria-label="Categoria del modello">
+              {["Tutti", ...availableCategories].map((cat) => (
                 <button
                   type="button"
                   key={cat}
                   className={categoryFilter === cat ? "on" : ""}
+                  aria-pressed={categoryFilter === cat}
                   onClick={() => setCategoryFilter(cat)}
                 >
                   {cat}
@@ -906,10 +1026,7 @@ export function DocumentModels({
             </div>
             <div className="template-grid">
               {visibleTemplates.map((t) => (
-                <section
-                  className={"template-card " + categorySlug(t.category)}
-                  key={t.id}
-                >
+                <section className="template-card" key={t.id}>
                   <div className="list-heading">
                     <FileCheck2 size={17} />
                     <strong>{t.name}</strong>
@@ -928,6 +1045,11 @@ export function DocumentModels({
                           : "esempi allegati"}
                       </span>
                     )}
+                    {t.examples?.some((e) => e.mime === "application/pdf") && (
+                      <span className="status-pill risk-low">
+                        PDF compilabile
+                      </span>
+                    )}
                   </div>
                   <div className="actions">
                     <button
@@ -942,19 +1064,25 @@ export function DocumentModels({
                       type="button"
                       className="outline"
                       onClick={() => {
+                        setError("");
+                        setImportInfo("");
+                        setPendingFiles([]);
+                        setExFileNotes("");
+                        setShowAttachFile(false);
                         set({ ...t });
-                        setExMode("none");
                       }}
                     >
-                      Modifica e esempi
+                      Modifica
                     </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => useTemplate(t)}
-                    >
-                      Usa in chat <ArrowUpRight size={15} />
-                    </button>
+                    {useTemplate && (
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => useTemplate(t)}
+                      >
+                        Usa in chat <ArrowUpRight size={15} />
+                      </button>
+                    )}
                   </div>
                 </section>
               ))}
@@ -979,30 +1107,90 @@ export function DocumentModels({
   );
 }
 
+type BrowseFile = {
+  name: string;
+  ext: string;
+  size: number;
+  supported: boolean;
+};
+
 type BrowseResult = {
   current: string;
   parent: string;
   shortcuts: { label: string; path: string }[];
   entries: { name: string; path: string; files: number }[];
+  files: BrowseFile[];
+  entriesCount?: number;
+  filesCount?: number;
+  entriesTruncated?: boolean;
+  filesTruncated?: boolean;
+  query?: string;
+  totalFilesCount: number;
   supportedFilesCount: number;
 };
 
+/** Avvisa quando l'elenco mostrato e' solo una parte del contenuto della cartella. */
+function BrowseNotice({ data }: { data: BrowseResult }) {
+  const parts: string[] = [];
+  if (data.entriesTruncated) {
+    parts.push(`${data.entries.length} cartelle su ${data.entriesCount ?? data.entries.length}`);
+  }
+  if (data.filesTruncated) {
+    parts.push(`${data.files.length} file su ${data.filesCount ?? data.files.length}`);
+  }
+  if (!parts.length) return null;
+  return (
+    <p className="muted compact browse-notice" role="status">
+      Elenco parziale: mostrati {parts.join(" e ")}. Filtra per nome o apri una sottocartella.
+    </p>
+  );
+}
+
+type FolderSync = {
+  limited: boolean;
+  fileCount: number;
+  totalFiles?: number;
+};
+
+function formatFileSize(bytes: number) {
+  if (!bytes) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isSameFolderRoot(current: string, root: string) {
+  const norm = (s: string) => s.trim().replace(/[\\/]+$/, "").toLowerCase();
+  return norm(current) === norm(root);
+}
+
 export function FoldersPanel({
   session,
+  initialInspectFolderId = null,
   onReload,
   close,
 }: {
   session: Session;
+  initialInspectFolderId?: number | null;
   onReload: () => Promise<void>;
   close: () => void;
 }) {
   const [folders, setFolders] = useState<FolderItem[]>(session.folders || []),
     [path, setPath] = useState(""),
     [label, setLabel] = useState(""),
+    [folderNote, setFolderNote] = useState(""),
+    [editingFolderNoteId, setEditingFolderNoteId] = useState<number | null>(null),
+    [editingFolderNoteDraft, setEditingFolderNoteDraft] = useState(""),
     [recursive, setRecursive] = useState(true),
     [browsing, setBrowsing] = useState(false),
     [browseData, setBrowseData] = useState<BrowseResult | null>(null),
+    [browseFilter, setBrowseFilter] = useState(""),
+    [inspectFolderId, setInspectFolderId] = useState<number | null>(initialInspectFolderId),
+    [inspectData, setInspectData] = useState<BrowseResult | null>(null),
+    [inspectLoading, setInspectLoading] = useState(false),
+    [inspectError, setInspectError] = useState(""),
     [busy, setBusy] = useState(false),
+    [confirmUnlink, setConfirmUnlink] = useState<FolderItem | null>(null),
     [statusMsg, setStatusMsg] = useState(""),
     [error, setError] = useState("");
 
@@ -1010,21 +1198,70 @@ export function FoldersPanel({
     setFolders(session.folders || []);
   }, [session.folders]);
 
-  async function loadBrowse(targetPath = "") {
-    setBusy(true);
+  async function openFolderInspect(f: FolderItem, targetPath?: string) {
+    if (!f.exists) return;
+    setInspectFolderId(f.id);
+    setInspectLoading(true);
+    setInspectError("");
+    try {
+      const r = await api<BrowseResult>(
+        "/fs/browse?path=" + encodeURIComponent(targetPath ?? f.path),
+      );
+      setInspectData(r);
+    } catch (e) {
+      setInspectError(err(e));
+    } finally {
+      setInspectLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!initialInspectFolderId) return;
+    const found = (session.folders || []).find((f) => f.id === initialInspectFolderId && f.exists);
+    if (found) {
+      void openFolderInspect(found);
+    }
+  }, [initialInspectFolderId]);
+
+  async function loadBrowse(targetPath = "", filter = "", quiet = false) {
+    if (!quiet) setBusy(true);
     setError("");
     try {
       const r = await api<BrowseResult>(
-        "/fs/browse?path=" + encodeURIComponent(targetPath),
+        "/fs/browse?path=" +
+          encodeURIComponent(targetPath) +
+          (filter.trim() ? "&q=" + encodeURIComponent(filter.trim()) : ""),
       );
       setBrowseData(r);
       setBrowsing(true);
     } catch (e) {
+      if (targetPath.trim()) {
+        try {
+          const fallback = await api<BrowseResult>("/fs/browse?path=");
+          setBrowseData(fallback);
+          setBrowsing(true);
+          setStatusMsg("Percorso iniziale non trovato: aperto l'elenco principale.");
+          return;
+        } catch (fallbackErr) {
+          setError(err(fallbackErr));
+          return;
+        }
+      }
       setError(err(e));
     } finally {
-      setBusy(false);
+      if (!quiet) setBusy(false);
     }
   }
+
+  // Il filtro viaggia sul server: raggiunge anche le voci oltre il limite dell'elenco.
+  useEffect(() => {
+    if (!browsing || !browseData) return;
+    if (browseFilter.trim() === (browseData.query ?? "")) return;
+    const timer = setTimeout(() => {
+      void loadBrowse(browseData.current, browseFilter, true);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [browseFilter, browsing, browseData]);
 
   async function addFolder() {
     if (!path.trim()) return;
@@ -1034,19 +1271,38 @@ export function FoldersPanel({
     try {
       const r = await api<{
         folder: FolderItem;
-        sync: { added: number; updated: number; removed: number; fileCount: number };
+        sync: FolderSync;
       }>(`/matters/${session.matter}/folders`, "POST", {
         path: path.trim(),
         label: label.trim(),
+        note: folderNote.trim(),
         recursive,
         enabled: true,
       });
       setPath("");
       setLabel("");
+      setFolderNote("");
       setBrowsing(false);
+      setBrowseFilter("");
       setStatusMsg(
-        `Cartella "${r.folder.label}" collegata: ${r.sync.fileCount} file indicizzati.`,
+        `«${r.folder.label}» aggiunta all'area Retrieval (${r.sync.fileCount} file rilevati).`,
       );
+      await onReload();
+    } catch (e) {
+      setError(err(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveFolderNote(f: FolderItem) {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/matters/${session.matter}/folders/${f.id}`, "PUT", {
+        note: editingFolderNoteDraft,
+      });
+      setEditingFolderNoteId(null);
       await onReload();
     } catch (e) {
       setError(err(e));
@@ -1077,10 +1333,11 @@ export function FoldersPanel({
     try {
       const r = await api<{
         folder: FolderItem;
-        sync: { added: number; updated: number; removed: number; fileCount: number };
+        sync: FolderSync;
       }>(`/matters/${session.matter}/folders/${f.id}/sync`, "POST");
       setStatusMsg(
-        `${r.folder.label}: +${r.sync.added} nuovi, ${r.sync.updated} aggiornati, ${r.sync.removed} rimossi.`,
+        `«${r.folder.label}» aggiornata: ${r.sync.fileCount} file rilevati.` +
+          (r.sync.limited ? " Limite di scansione raggiunto." : ""),
       );
       await onReload();
     } catch (e) {
@@ -1096,31 +1353,13 @@ export function FoldersPanel({
     setStatusMsg("");
     try {
       await api(`/matters/${session.matter}/folders/${f.id}`, "DELETE");
-      setStatusMsg(`Cartella "${f.label}" scollegata dalla pratica.`);
-      await onReload();
-    } catch (e) {
-      setError(err(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function importBrowserFolder(fileList: FileList | null) {
-    if (!fileList?.length) return;
-    setBusy(true);
-    setError("");
-    setStatusMsg("");
-    let ok = 0;
-    try {
-      for (const f of Array.from(fileList)) {
-        if (!/\.(pdf|docx|xlsx|txt|md|csv|png|jpe?g)$/i.test(f.name)) continue;
-        const fd = new FormData();
-        fd.set("file", f);
-        fd.set("attach", "false");
-        await api(`/sessions/${session.id}/upload`, "POST", fd);
-        ok++;
+      setConfirmUnlink(null);
+      if (inspectFolderId === f.id) {
+        setInspectFolderId(null);
+        setInspectData(null);
+        setInspectError("");
       }
-      setStatusMsg(`Importati ${ok} file dalla cartella selezionata nel fascicolo.`);
+      setStatusMsg(`Cartella "${f.label}" rimossa dall'area Retrieval.`);
       await onReload();
     } catch (e) {
       setError(err(e));
@@ -1130,42 +1369,126 @@ export function FoldersPanel({
   }
 
   return (
-    <Modal title="Cartelle di retrieval" wide onClose={close}>
+    <>
+    <Modal title="Area Retrieval" description="Collega le cartelle locali del computer a questa pratica." wide onClose={() => { if (!busy) close(); }}>
       <p className="muted">
-        Collega una o più cartelle locali contenenti contratti, allegati o atti.
-        Tutti i file supportati vengono indicizzati e aggiornati per la ricerca
-        ibrida e puntuale di questa pratica.
+        Le cartelle collegate vengono indicizzate in background (ricerca testuale locale FTS5 e indice dei capitoli) senza copiare i file, per essere consultate dall&apos;agente Retrieval. Clicca su un percorso collegato per vedere subito il suo contenuto.
       </p>
 
       <div className="folder-list">
-        {folders.map((f) => (
+        {folders.map((f) => {
+          const isInspecting = inspectFolderId === f.id;
+          const inspectEntries = inspectData?.entries ?? [];
+          const inspectFiles = inspectData?.files ?? [];
+          return (
           <section className="folder-card" key={f.id}>
             <div className="folder-card-top">
               <div className="folder-title">
                 <FolderSearch size={17} />
                 <div>
                   <strong>{f.label}</strong>
-                  <small className="folder-path mono-path">{f.path}</small>
+                  <button
+                    type="button"
+                    className="folder-path folder-path-btn mono-path"
+                    disabled={busy || !f.exists}
+                    aria-expanded={isInspecting}
+                    title={f.exists ? "Clicca per aprire il percorso e vedere i file" : "Cartella non trovata"}
+                    onClick={() => {
+                      if (isInspecting) {
+                        setInspectFolderId(null);
+                        setInspectData(null);
+                        setInspectError("");
+                      } else {
+                        void openFolderInspect(f);
+                      }
+                    }}
+                  >
+                    <FolderOpen size={12} />
+                    <span>{f.path}</span>
+                  </button>
                 </div>
               </div>
               <span
                 className={
                   "status-pill " +
-                  (!f.exists ? "risk-high" : f.enabled ? "risk-low" : "risk-mid")
+                  (!f.exists || f.indexStatus === "error"
+                    ? "risk-high"
+                    : !f.enabled || f.indexStatus === "indexing" || f.indexStatus === "idle"
+                      ? "risk-mid"
+                      : "risk-low")
                 }
               >
-                {!f.exists ? "Non trovata" : f.enabled ? "Attiva" : "In pausa"}
+                {!f.exists
+                  ? "Non trovata"
+                  : !f.enabled
+                    ? "In pausa"
+                    : f.indexStatus === "ready"
+                      ? "Pronta"
+                      : f.indexStatus === "error"
+                        ? "Errore indice"
+                        : "Indicizzazione…"}
               </span>
             </div>
             <div className="folder-meta">
-              <span>{f.fileCount} file indicizzati</span>
+              <span>{f.fileCount} file rilevati</span>
+              {f.indexStatus === "ready" && (f.indexedPages ?? 0) > 0 && (
+                <span>{f.indexedPages} pagine indicizzate</span>
+              )}
               <span>{f.recursive ? "Incluse sottocartelle" : "Solo primo livello"}</span>
               {f.lastSync && (
                 <span>
-                  Sync: {new Date(f.lastSync).toLocaleString("it-IT")}
+                  Verifica: {new Date(f.lastSync).toLocaleString("it-IT")}
                 </span>
               )}
             </div>
+            {f.indexError && <p className="tool-hint">{f.indexError}</p>}
+            {editingFolderNoteId === f.id ? (
+              <div className="source-note-editor">
+                <textarea
+                  rows={2}
+                  maxLength={1000}
+                  aria-label={"Descrizione per cartella " + f.label}
+                  placeholder="Descrivi cosa contiene questa cartella per aiutare l'assistente a capire quando consultarla…"
+                  value={editingFolderNoteDraft}
+                  disabled={busy}
+                  onChange={(e) => setEditingFolderNoteDraft(e.target.value)}
+                />
+                <div className="source-note-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={busy}
+                    onClick={() => setEditingFolderNoteId(null)}
+                  >
+                    Annulla
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn primary-mini"
+                    disabled={busy}
+                    onClick={() => void saveFolderNote(f)}
+                  >
+                    Salva
+                  </button>
+                </div>
+              </div>
+            ) : (
+              f.note && (
+                <button
+                  type="button"
+                  className="source-note-preview"
+                  disabled={busy}
+                  title="Clicca per modificare la nota"
+                  onClick={() => {
+                    setEditingFolderNoteId(f.id);
+                    setEditingFolderNoteDraft(f.note || "");
+                  }}
+                >
+                  <StickyNote size={12} />
+                  <span>{f.note}</span>
+                </button>
+              )
+            )}
             <div className="folder-actions">
               <label className="inline-check">
                 <input
@@ -1175,9 +1498,42 @@ export function FoldersPanel({
                   disabled={busy}
                   onChange={() => void toggleEnabled(f)}
                 />
-                Attiva per retrieval
+                Attiva in Retrieval
               </label>
               <div className="inline-actions">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    if (editingFolderNoteId === f.id) {
+                      setEditingFolderNoteId(null);
+                    } else {
+                      setEditingFolderNoteId(f.id);
+                      setEditingFolderNoteDraft(f.note || "");
+                    }
+                  }}
+                >
+                  <StickyNote size={13} />
+                  Nota
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={busy || !f.exists}
+                  onClick={() => {
+                    if (isInspecting) {
+                      setInspectFolderId(null);
+                      setInspectData(null);
+                      setInspectError("");
+                    } else {
+                      void openFolderInspect(f);
+                    }
+                  }}
+                >
+                  <FolderOpen size={13} />
+                  {isInspecting ? "Chiudi vista" : "Apri"}
+                </button>
                 <button
                   type="button"
                   className="mini-btn"
@@ -1185,27 +1541,102 @@ export function FoldersPanel({
                   onClick={() => void syncNow(f)}
                 >
                   <RefreshCw size={13} />
-                  Sincronizza
+                  Aggiorna
                 </button>
                 <button
                   type="button"
                   className="mini-btn danger-outline"
                   disabled={busy}
-                  onClick={() => void removeFolder(f)}
+                  onClick={() => setConfirmUnlink(f)}
                 >
                   <Trash2 size={13} />
                   Scollega
                 </button>
               </div>
             </div>
+            {isInspecting && (
+              <div className="folder-inspector-box" aria-label={`Contenuto di ${f.label}`}>
+                <div className="folder-inspector-head">
+                  <div>
+                    <strong className="mono-path">{inspectData?.current || f.path}</strong>
+                    {inspectData && !inspectLoading && (
+                      <small className="folder-inspector-summary">
+                        {inspectData.supportedFilesCount ?? inspectFiles.filter((x) => x.supported).length} supportati su {inspectData.totalFilesCount ?? inspectFiles.length} file
+                        {inspectEntries.length > 0 ? ` · ${inspectEntries.length} sottocartelle` : ""}
+                      </small>
+                    )}
+                  </div>
+                  <div className="inline-actions">
+                    {inspectData?.parent && !isSameFolderRoot(inspectData.current, f.path) && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={inspectLoading}
+                        onClick={() => void openFolderInspect(f, inspectData.parent)}
+                      >
+                        Su
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => {
+                        setInspectFolderId(null);
+                        setInspectData(null);
+                        setInspectError("");
+                      }}
+                    >
+                      Chiudi
+                    </button>
+                  </div>
+                </div>
+                {inspectLoading && <p className="muted compact">Apertura cartella…</p>}
+                {inspectError && <p role="alert">{inspectError}</p>}
+                {!inspectLoading && !inspectError && inspectData && (
+                  <BrowseNotice data={inspectData} />
+                )}
+                {!inspectLoading && !inspectError && inspectData && (
+                  <div className="folder-inspector-list">
+                    {inspectEntries.map((entry) => (
+                      <button
+                        type="button"
+                        key={entry.path}
+                        className="browser-entry"
+                        onClick={() => void openFolderInspect(f, entry.path)}
+                      >
+                        <Folder size={14} />
+                        <span>{entry.name}</span>
+                        {entry.files > 0 && <small>{entry.files} file</small>}
+                      </button>
+                    ))}
+                    {inspectFiles.map((fileItem) => (
+                      <div
+                        key={fileItem.name}
+                        className={"browser-file " + (fileItem.supported ? "" : "unsupported")}
+                        title={fileItem.supported ? fileItem.name : `${fileItem.name} (formato non indicizzabile)`}
+                      >
+                        <FileText size={14} />
+                        <span>{fileItem.name}</span>
+                        <small className="browser-file-meta">
+                          {(fileItem.ext.replace(/^\./, "").toUpperCase() || "FILE") + " · " + formatFileSize(fileItem.size)}
+                        </small>
+                      </div>
+                    ))}
+                    {!inspectEntries.length && !inspectFiles.length && (
+                      <p className="muted compact">Cartella vuota.</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
-        ))}
+          );
+        })}
         {!folders.length && (
           <div className="subtle-box">
-            <strong>Nessuna cartella collegata a questa pratica</strong>
+            <strong>Nessuna cartella nell&apos;area Retrieval</strong>
             <p>
-              Inserisci il percorso di una cartella o sfoglia il computer qui sotto
-              per iniziare il retrieval automatico sui file.
+              Sfoglia il computer o inserisci il percorso di una cartella locale per aggiungerla all&apos;area Retrieval.
             </p>
           </div>
         )}
@@ -1221,7 +1652,7 @@ export function FoldersPanel({
           void addFolder();
         }}
       >
-        <h3>Collega nuova cartella locale</h3>
+        <h3>Collega cartella locale</h3>
         <div className="folder-path-row">
           <input
             aria-label="Percorso cartella"
@@ -1241,66 +1672,107 @@ export function FoldersPanel({
           </button>
         </div>
 
-        {browsing && browseData && (
-          <div className="browser-box">
-            <div className="browser-head">
-              <strong>{browseData.current || "Risorse del computer"}</strong>
-              <div className="inline-actions">
-                {browseData.parent && (
+        {browsing && browseData && (() => {
+          const browseEntries = browseData.entries ?? [];
+          const browseFiles = browseData.files ?? [];
+          const totalFiles = browseData.totalFilesCount ?? browseFiles.length;
+          return (
+            <div className="browser-box">
+              <div className="browser-head">
+                <strong>{browseData.current || "Risorse del computer"}</strong>
+                <div className="inline-actions">
+                  {browseData.current && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => void loadBrowse(browseData.parent || "")}
+                    >
+                      Su
+                    </button>
+                  )}
+                  {browseData.current && (
+                    <button
+                      type="button"
+                      className="mini-btn primary-mini"
+                      onClick={() => {
+                        setPath(browseData.current);
+                        setBrowsing(false);
+                      }}
+                    >
+                      <Check size={13} />
+                      Seleziona questa cartella ({totalFiles} file)
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="browser-shortcuts">
+                {(browseData.shortcuts ?? []).map((sc) => (
                   <button
                     type="button"
+                    key={sc.path}
                     className="mini-btn"
-                    onClick={() => void loadBrowse(browseData.parent)}
+                    onClick={() => void loadBrowse(sc.path)}
                   >
-                    Su
+                    {sc.label}
                   </button>
-                )}
-                {browseData.current && (
+                ))}
+              </div>
+              {browseData.current && (
+                <div className="browser-filter">
+                  <Search size={13} />
+                  <input
+                    aria-label="Filtra cartelle e file per nome"
+                    placeholder="Filtra per nome…"
+                    value={browseFilter}
+                    onChange={(e) => setBrowseFilter(e.target.value)}
+                  />
+                  {browseFilter && (
+                    <button
+                      type="button"
+                      className="text-btn"
+                      onClick={() => setBrowseFilter("")}
+                    >
+                      Azzera
+                    </button>
+                  )}
+                </div>
+              )}
+              <BrowseNotice data={browseData} />
+              <div className="browser-entries">
+                {browseEntries.map((entry) => (
                   <button
                     type="button"
-                    className="mini-btn primary-mini"
-                    onClick={() => {
-                      setPath(browseData.current);
-                      setBrowsing(false);
-                    }}
+                    key={entry.path}
+                    className="browser-entry"
+                    onClick={() => void loadBrowse(entry.path)}
                   >
-                    <Check size={13} />
-                    Seleziona questa cartella ({browseData.supportedFilesCount} file)
+                    <Folder size={14} />
+                    <span>{entry.name}</span>
+                    {entry.files > 0 && <small>{entry.files} file</small>}
                   </button>
+                ))}
+                {browseFiles.map((f) => (
+                  <div
+                    key={f.name}
+                    className={"browser-file " + (f.supported ? "" : "unsupported")}
+                    title={f.supported ? f.name : `${f.name} (formato non indicizzabile)`}
+                  >
+                    <FileText size={14} />
+                    <span>{f.name}</span>
+                    <small className="browser-file-meta">
+                      {(f.ext.replace(/^\./, "").toUpperCase() || "FILE") + " · " + formatFileSize(f.size)}
+                    </small>
+                  </div>
+                ))}
+                {!browseEntries.length && !browseFiles.length && (
+                  <p className="muted compact">
+                    {browseData.query ? "Nessun nome corrisponde al filtro." : "Cartella vuota."}
+                  </p>
                 )}
               </div>
             </div>
-            <div className="browser-shortcuts">
-              {browseData.shortcuts.map((sc) => (
-                <button
-                  type="button"
-                  key={sc.path}
-                  className="mini-btn"
-                  onClick={() => void loadBrowse(sc.path)}
-                >
-                  {sc.label}
-                </button>
-              ))}
-            </div>
-            <div className="browser-entries">
-              {browseData.entries.map((entry) => (
-                <button
-                  type="button"
-                  key={entry.path}
-                  className="browser-entry"
-                  onClick={() => void loadBrowse(entry.path)}
-                >
-                  <Folder size={14} />
-                  <span>{entry.name}</span>
-                  {entry.files > 0 && <small>{entry.files} file</small>}
-                </button>
-              ))}
-              {!browseData.entries.length && (
-                <p className="muted compact">Nessuna sottocartella.</p>
-              )}
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         <div className="pair">
           <label>
@@ -1322,26 +1794,35 @@ export function FoldersPanel({
           </label>
         </div>
 
+        <label>
+          Descrizione per l&apos;assistente (opzionale)
+          <input
+            maxLength={1000}
+            placeholder="Es. Manuali tecnici, normativa di settore o template da consultare quando serve"
+            value={folderNote}
+            onChange={(e) => setFolderNote(e.target.value)}
+          />
+        </label>
+
         <footer className="actions">
-          <label className="outline import-dir-btn">
-            <Upload size={14} />
-            Importa da finestra browser
-            <input
-              type="file"
-              multiple
-              // @ts-expect-error webkitdirectory is supported in Chromium/Chrome
-              webkitdirectory=""
-              style={{ display: "none" }}
-              onChange={(e) => void importBrowserFolder(e.target.files)}
-            />
-          </label>
           <button className="primary" disabled={busy || !path.trim()}>
             <FolderPlus size={15} />
-            Collega e indicizza cartella
+            Aggiungi a Retrieval
           </button>
         </footer>
       </form>
     </Modal>
+    {confirmUnlink && (
+      <ConfirmModal
+        title="Scollega cartella"
+        message={`Vuoi scollegare «${confirmUnlink.label}» dall'area Retrieval? L'indice locale e i documenti che ne derivano vengono rimossi dalla pratica. I file sul computer non vengono toccati.`}
+        confirmLabel="Scollega cartella"
+        busy={busy}
+        onConfirm={() => void removeFolder(confirmUnlink)}
+        onCancel={() => setConfirmUnlink(null)}
+      />
+    )}
+    </>
   );
 }
 
@@ -1368,7 +1849,15 @@ export function Practices({
 
   async function open(m: number) {
     const existing = studio.sessions.find((s) => s.matter === m);
-    if (existing) await activate(existing.id);
+    if (existing) {
+      await activate(existing.id);
+      return;
+    }
+    // Pratica senza conversazioni: ne apre una nuova invece di non reagire al click.
+    const created = await api<{ id: number }>(`/matters/${m}/sessions`, "POST", {
+      name: "Nuova conversazione",
+    });
+    await activate(created.id);
   }
 
   async function add() {
@@ -1403,7 +1892,7 @@ export function Practices({
 
   return (
     <>
-      <Modal title="Pratiche" onClose={close}>
+      <Modal title="Pratiche" description="Apri una pratica o creane una nuova." onClose={close}>
         <div className="practice-list">
           {studio.matters.map((m) => (
             <div
@@ -1420,12 +1909,10 @@ export function Practices({
                 <Folder size={17} />
                 <div className="practice-info">
                   <span>{m.name}</span>
-                  {typeof m.docCount === "number" && (
-                    <small>
-                      {m.docCount} doc · {m.sessionCount || 0} chat ·{" "}
-                      {m.folderCount || 0} cartelle
-                    </small>
-                  )}
+                  <small>
+                    {m.docCount ? `${m.docCount} doc · ` : ""}
+                    {m.sessionCount || 0} chat · {m.folderCount || 0} cartelle retrieval
+                  </small>
                 </div>
                 <ChevronRight size={16} />
               </button>
@@ -1483,6 +1970,31 @@ export function Practices({
   );
 }
 
+const UPLOAD_MAX_BYTES = 32 * 1024 * 1024;
+const UPLOAD_EXTENSIONS = [
+  ".pdf", ".docx", ".eml", ".xlsx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg",
+];
+
+type QueuedUpload = {
+  key: string;
+  file: File;
+  status: "pending" | "uploading" | "done" | "error";
+  issue: string;
+};
+
+/** Controlli locali prima di spedire: evitano un caricamento intero per un rifiuto del server. */
+function uploadIssue(file: File): string {
+  const ext = "." + (file.name.split(".").pop() || "").toLowerCase();
+  if (!UPLOAD_EXTENSIONS.includes(ext)) {
+    return "Formato non supportato.";
+  }
+  if (!file.size) return "Il file è vuoto.";
+  if (file.size > UPLOAD_MAX_BYTES) {
+    return "Supera i 32 MB (" + formatFileSize(file.size) + ").";
+  }
+  return "";
+}
+
 export function UploadPanel({
   session,
   complete,
@@ -1492,38 +2004,69 @@ export function UploadPanel({
   complete: (s: Session) => void;
   close: () => void;
 }) {
-  const [files, setFiles] = useState<File[]>([]),
-    [attach, setAttach] = useState(true),
-    [pending, setPending] = useState(false),
-    [error, setError] = useState("");
+  const [queue, setQueue] = useState<QueuedUpload[]>([]),
+    [pending, setPending] = useState(false);
+  const ready = queue.filter((item) => item.status === "pending");
+  const rejected = queue.filter((item) => item.status === "error");
+
+  function addFiles(list: FileList | null) {
+    const incoming = Array.from(list || []);
+    if (!incoming.length) return;
+    setQueue((current) => {
+      const seen = new Set(current.map((item) => item.file.name + ":" + item.file.size));
+      const added: QueuedUpload[] = [];
+      for (const file of incoming) {
+        const id = file.name + ":" + file.size;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const issue = uploadIssue(file);
+        added.push({
+          key: crypto.randomUUID(),
+          file,
+          status: issue ? "error" : "pending",
+          issue,
+        });
+      }
+      return [...current, ...added];
+    });
+  }
+
+  function update(key: string, patch: Partial<QueuedUpload>) {
+    setQueue((current) =>
+      current.map((item) => (item.key === key ? { ...item, ...patch } : item)),
+    );
+  }
+
   async function run() {
+    if (pending || !ready.length) return;
     setPending(true);
-    setError("");
-    let i = 0;
-    try {
-      for (const file of files) {
+    let failed = 0;
+    for (const item of ready) {
+      update(item.key, { status: "uploading", issue: "" });
+      try {
         const data = new FormData();
-        data.set("file", file);
-        data.set("attach", String(attach));
+        data.set("file", item.file);
+        data.set("attach", "true");
         const r = await api<{ session: Session }>(
           "/sessions/" + session.id + "/upload",
           "POST",
           data,
         );
         complete(r.session);
-        i++;
+        update(item.key, { status: "done" });
+      } catch (e) {
+        failed++;
+        update(item.key, { status: "error", issue: err(e) });
       }
-      close();
-    } catch (e) {
-      setError(err(e));
-      setFiles(files.slice(i));
-    } finally {
-      setPending(false);
     }
+    setPending(false);
+    if (!failed) close();
   }
+
   return (
     <Modal
       title="Carica documenti"
+      description="I documenti caricati vengono inseriti nel contesto della conversazione."
       onClose={() => {
         if (!pending) close();
       }}
@@ -1533,153 +2076,75 @@ export function UploadPanel({
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
-          if (!pending) setFiles(Array.from(e.dataTransfer.files));
+          if (!pending) addFiles(e.dataTransfer.files);
         }}
       >
         <Upload />
         <strong>Scegli o trascina i file</strong>
         <span>
-          PDF, Word, Excel, CSV, Markdown, testo, JPG e PNG · 32 MB per file
+          PDF, Word, email EML, Excel, CSV, Markdown, testo, JPG e PNG · 32 MB per file
         </span>
         <input
           type="file"
           multiple
           disabled={pending}
-          accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.png,.jpg,.jpeg"
-          onChange={(e) => setFiles(Array.from(e.target.files || []))}
+          accept=".pdf,.docx,.eml,.xlsx,.txt,.md,.csv,.png,.jpg,.jpeg"
+          onChange={(e) => {
+            addFiles(e.target.files);
+            e.target.value = "";
+          }}
         />
       </label>
-      {files.map((f, i) => (
-        <div className="upload-name" key={i}>
+      {queue.map((item) => (
+        <div className={"upload-row upload-" + item.status} key={item.key}>
           <FileText size={15} />
-          {f.name}
+          <span className="upload-row-name" title={item.file.name}>
+            {item.file.name}
+          </span>
+          <small>{formatFileSize(item.file.size)}</small>
+          <span className="upload-row-state">
+            {item.status === "done" ? (
+              <>
+                <Check size={13} /> Caricato
+              </>
+            ) : item.status === "uploading" ? (
+              "Caricamento…"
+            ) : (
+              item.issue
+            )}
+          </span>
+          {item.status !== "uploading" && item.status !== "done" && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={"Togli dalla coda " + item.file.name}
+              title="Togli dalla coda"
+              onClick={() => setQueue((current) => current.filter((q) => q.key !== item.key))}
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
         </div>
       ))}
-      <label className="radio-row">
-        <input type="radio" checked={attach} onChange={() => setAttach(true)} />
-        Aggiungi al contesto della chat
-      </label>
-      <label className="radio-row">
-        <input
-          type="radio"
-          checked={!attach}
-          onChange={() => setAttach(false)}
-        />
-        Archivia nella pratica
-      </label>
-      {error && <p role="alert">{error}</p>}
+      {rejected.length > 0 && !pending && (
+        <p className="muted compact" role="status">
+          {rejected.length === 1
+            ? "1 file non può essere caricato: toglilo dalla coda o sostituiscilo."
+            : rejected.length + " file non possono essere caricati: toglili dalla coda o sostituiscili."}
+        </p>
+      )}
       <footer className="actions">
+        <span className="muted upload-count">
+          {ready.length === 1 ? "1 file pronto" : ready.length + " file pronti"}
+        </span>
         <button
           className="primary"
           onClick={() => void run()}
-          disabled={pending || !files.length}
+          disabled={pending || !ready.length}
         >
           {pending ? "Caricamento…" : "Carica documenti"}
         </button>
       </footer>
-    </Modal>
-  );
-}
-
-export function SearchPanel({
-  session,
-  studio,
-  onSource,
-  onAttach,
-  close,
-}: {
-  session: Session;
-  studio: Studio;
-  onSource: (s: Source) => void;
-  onAttach: (id: number) => Promise<void>;
-  close: () => void;
-}) {
-  const [q, setQ] = useState(""),
-    [result, setResult] = useState<{
-      sources: Source[];
-      method: string;
-    } | null>(null),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  async function run() {
-    setBusy(true);
-    setError("");
-    try {
-      setResult(
-        await api("/matters/" + session.matter + "/search", "POST", {
-          query: q,
-        }),
-      );
-    } catch (e) {
-      setError(err(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Modal title="Cerca nel fascicolo" onClose={close}>
-      <form
-        className="search-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void run();
-        }}
-      >
-        <input
-          autoFocus
-          required
-          aria-label="Termine di ricerca"
-          placeholder="Cerca una clausola, un articolo o un concetto…"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-        />
-        <button className="primary" disabled={busy || !q.trim()}>
-          <Search size={16} />
-          {busy ? "Ricerca…" : "Cerca"}
-        </button>
-      </form>
-      <p className="muted">
-        {studio.online && studio.settings.semantic
-          ? "La ricerca semantica indicizza i passaggi con Gemini Embedding (solo cartelle attive)."
-          : "Ricerca testuale nei documenti della pratica e nelle cartelle attive."}
-      </p>
-      {result && (
-        <>
-          <h3>{result.method}</h3>
-          {!result.sources.length && <p>Nessun passaggio trovato.</p>}
-          {result.sources.map((s) => (
-            <div className="search-hit" key={s.id}>
-              <button
-                type="button"
-                className="source-link"
-                onClick={() => onSource(s)}
-              >
-                <FileText size={15} />
-                {s.name} · {s.label}
-              </button>
-              <p>{s.quote}</p>
-              <button
-                type="button"
-                className="outline"
-                disabled={session.selected.includes(s.doc)}
-                onClick={() =>
-                  void onAttach(s.doc).catch((e) => setError(err(e)))
-                }
-              >
-                {session.selected.includes(s.doc) ? (
-                  <Check size={14} />
-                ) : (
-                  <Plus size={14} />
-                )}{" "}
-                {session.selected.includes(s.doc)
-                  ? "Nel contesto"
-                  : "Aggiungi documento intero"}
-              </button>
-            </div>
-          ))}
-        </>
-      )}
-      {error && <p role="alert">{error}</p>}
     </Modal>
   );
 }

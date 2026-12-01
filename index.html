@@ -3,7 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="theme-color" content="#f5f7fa" />
+    <script>
+      (() => {
+        let theme;
+        try { theme = localStorage.getItem("indice.theme"); } catch {}
+        const dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#111926" : "#f5f7fa";
+      })();
+    </script>
+    <meta name="description" content="Gestisci pratiche, consulta i documenti e prepara bozze con fonti verificabili." />
     <title>Indice · Studio legale</title>
     <link rel="icon" type="image/svg+xml" href="/indice.svg" />
   </head>

@@ -1,6 +1,8 @@
 # Indice
 
-Applicazione locale per gestire pratiche legali, indicizzare cartelle documentali, conversare con Gemini con citazioni verificabili sulle fonti originali e compilare modelli di documenti legali in chat. La pratica iniziale **Fornitura Orione** contiene un contratto, un addendum e un listino interamente fittizi.
+Applicazione locale per gestire pratiche legali, conversare con Gemini con citazioni verificabili sulle fonti nel contesto, cercare informazioni esterne sul web tramite Google Search (Gemini) o Tavily e compilare modelli di documenti legali in chat. La pratica iniziale **Fornitura Orione** contiene un contratto e un addendum interamente fittizi.
+
+Per la guida completa alle funzionalità, ai tool e all'architettura del Retrieval vedi [docs/DOCUMENTAZIONE_FUNZIONALE.md](file:///c:/Users/ASUS/Desktop/poc/legal/docs/DOCUMENTAZIONE_FUNZIONALE.md) e [docs/flusso-indice.svg](file:///c:/Users/ASUS/Desktop/poc/legal/docs/flusso-indice.svg).
 
 ## Avvio su Windows
 
@@ -18,20 +20,23 @@ Lo script prepara Python 3.12, installa le dipendenze, compila il frontend e avv
 1. **Direttamente dall'app**: aprire **Configurazione → Assistente**, incollare la propria chiave API Gemini, cliccare **Salva chiave** (salvata localmente nel database `.indice/indice.sqlite3`) ed eventualmente **Testa connessione**.
 2. **Da file `.env` o variabile d'ambiente**: impostare `GEMINI_API_KEY` in `.env` (copiando `.env.example`) oppure come variabile d'ambiente.
 
-In assenza di chiave, **Modalità locale** consente comunque di navigare le pratiche, sincronizzare cartelle, cercare passaggi, compilare bozze dai modelli ed esplorare tabelle e grafici estrattivi.
+In assenza di chiave, **Modalità locale** consente comunque di navigare le pratiche, gestire le cartelle dell'area Retrieval, compilare bozze dai modelli ed esplorare tabelle e grafici estrattivi sui documenti nel contesto.
 
 ## Funzionalità principali
 
-- **Cartelle di retrieval per pratica**: in **Cartelle retrieval** (o nella scheda **Cartelle** dell'inspector) è possibile collegare cartelle locali tramite percorso o esploratore integrato, includere sottocartelle, mettere in pausa/attivare singole cartelle e sincronizzare modifiche incrementali.
-- **Modelli di documenti legali + Esempi allegati**: include modelli standard preconfigurati (*Nota al cliente*, *Parere legale motivato*, *Lettera di diffida e messa in mora*, *Accordo di riservatezza NDA*, *Addendum contrattuale*, *Scheda di Due Diligence / Red Flag Report*) con categoria, tono, destinatario, giurisdizione, regole clausole, caratteristiche personalizzate ed **esempi allegabili** (file o testo) da cui trarre spunto.
-- **Compilazione guidata in chat ed export DOCX**: attivando un modello di documento, le indicazioni fornite dall'utente nella chat (e nei turni successivi) vengono recepite per compilare campi e sezioni, evidenziando solo i dati mancanti (`[DA COMPLETARE: ...]`) ed esportando il risultato in `.docx` o `.md`.
-- **Output tabulari, grafici e timeline**: l'assistente (o il selettore *Formato risposta*) produce tabelle interattive ordinabili/filtrabili (esportabili in CSV) e grafici SVG (`bar`, `horizontal_bar`, `line`, `donut`, `timeline` cronologiche).
-- **Orchestratore agentico multi-retrieval**: scompone richieste complesse in più strategie simultanee (`exact_clause`, `cell_range`, `document_summary`, `semantic_concept`, `full_document`) e attiva skill modulari verificabili in **Dettagli** e in **Configurazione → Orchestratore**. Approfondimenti in [ARCHITETTURA_E_ROADMAP.md](docs/ARCHITETTURA_E_ROADMAP.md).
-- **Gestione completa pratiche e conversazioni**: creazione ed eliminazione sicura con conferma per pratiche, conversazioni e singoli documenti.
+- **Documenti nel contesto**: nel pannello **Fonti → Contesto** puoi caricare i documenti da allegare alla conversazione e rimuoverli dal contesto quando non servono. Tutti i file nel contesto vengono passati a Gemini (PDF/immagini letti anche se scansionati grazie alla multimodalità) con citazioni verificabili sulle fonti originali.
+- **Area Retrieval (Agentico Veloce)**: nella sezione **Retrieval** (da sidebar o pannello **Fonti → Retrieval**) puoi sfogliare il computer vedendo cartelle e file presenti in ogni livello e collegare cartelle locali alla pratica. Un worker in background indicizza testi (SQLite FTS5) e capitoli senza copiare file, permettendo all'agente di consultare libri e archivi tramite `browse_library`, `get_outline`, `search_text` e `read_pages` con citazioni apribili direttamente sulla pagina originale.
+- **Ricerca web autonoma (Google Search / Tavily)**: con Gemini configurato la ricerca web funziona già tramite **Google Search nativo**; in **Configurazione → Integrazioni** puoi inserire opzionalmente una chiave **Tavily** (`tvly-...`) e testare la connessione. Attiva o disattiva lo strumento in **Configurazione → Strumenti** o dal pulsante **Web** nel compositore.
+- **Modelli di documenti legali + Creazione da documento**: include modelli standard preconfigurati (*Nota al cliente*, *Parere legale motivato*, *Lettera di diffida e messa in mora*, *Accordo di riservatezza NDA*, *Addendum contrattuale*, *Scheda di Due Diligence / Red Flag Report*) personalizzabili liberamente, con **generazione automatica della struttura da un documento allegato** tramite Gemini (modificabile prima del salvataggio) ed esempi allegati da file.
+- **Bozze modificabili**: usa un modello per generare una bozza nell'editor laterale **Bozza**, con formattazione visuale, sorgente Markdown, **Affina in chat**, export DOCX e **Archivia con nome…**.
+- **Aspetto**: scegli **Sistema**, **Chiaro** o **Scuro** in **Configurazione → Assistente → Aspetto**.
+- **Output tabulari, grafici e timeline**: l'assistente produce tabelle interattive ordinabili/filtrabili (esportabili in CSV) e grafici SVG (`bar`, `horizontal_bar`, `line`, `donut`, `timeline`) quando richiesti.
+- **Voce in diretta**: clicca sull'icona **Modalità vocale** per avviare subito la conversazione vocale con Gemini Live, che consulta i passaggi dei documenti nel contesto.
+- **Persistenza locale**: il database `.indice/indice.sqlite3` conserva pratiche, conversazioni, fonti, impostazioni e modelli. Gli originali caricati sono in `.indice/files` e le cartelle create nell’app in `.indice/archivio`.
 
 ## Sviluppo e verifica
 
-Frontend React, TypeScript, Vite, Radix UI e PDF.js. Backend FastAPI. Per lo sviluppo si può avviare Uvicorn su 8765 e il frontend con `npm.cmd run dev`.
+Frontend React, TypeScript, Vite, Radix UI e PDF.js. Backend FastAPI.
 
 ```powershell
 uv sync --locked --python 3.12
@@ -39,11 +44,4 @@ npm.cmd ci
 npm.cmd run build
 uv run --no-sync python -m unittest discover -s tests -v
 npx.cmd playwright test
-```
-
-I test browser utilizzano Chrome e avviano un servizio separato sulla porta 18765 con dati temporanei. Per eseguire anche la prova con chiamate reali e una chiave abilitata:
-
-```powershell
-$env:INDICE_TEST_GEMINI = '1'
-uv run --no-sync python -m unittest tests.test_live_gemini -v
 ```

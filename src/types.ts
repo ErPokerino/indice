@@ -1,6 +1,7 @@
 export type Source = {
   id: number;
   doc: number;
+  retrievalDocId?: number;
   name: string;
   label: string;
   page: number | null;
@@ -9,12 +10,22 @@ export type Source = {
   visual: boolean;
 };
 
+export type WebSource = {
+  id: number;
+  title: string;
+  url: string;
+  site: string;
+  excerpt: string;
+};
+
 export type Doc = {
   id: number;
+  retrievalDocId?: number;
   name: string;
   mime: string;
   pages: number;
   visualPages: number[];
+  note?: string;
   folderId?: number | null;
   folderLabel?: string | null;
   relPath?: string | null;
@@ -31,9 +42,14 @@ export type Folder = {
   lastSync: string | null;
   fileCount: number;
   exists: boolean;
+  note?: string;
+  indexStatus?: "idle" | "indexing" | "ready" | "error";
+  indexedFiles?: number;
+  indexedPages?: number;
+  indexError?: string;
 };
 
-export type Meter = { used: number; limit: number; estimated: boolean };
+export type Meter = { used: number; limit: number; estimated: boolean; cached?: number };
 
 export type TemplateAttr = { key: string; value: string };
 
@@ -91,10 +107,17 @@ export type ChartData = {
 export type CompiledDocument = {
   title: string;
   templateName?: string;
+  templateId?: number;
+  sourcePdfExampleId?: number;
+  sourcePdfName?: string;
   content: string;
   compiledFields?: { field: string; value: string }[];
   missingFields?: string[];
+  editedAt?: string;
+  archived?: { doc?: number; folderId: number; folder: string; filename: string; path: string; at: string; request: string };
 };
+
+export type ArchiveDestination = { filename: string; folder_id?: number; new_folder?: string; directory?: string; request: string };
 
 export type PlanStep = {
   strategy: string;
@@ -109,18 +132,30 @@ export type Turn = {
   question: string;
   text: string;
   sources: Source[];
+  webQuery?: string;
+  webQueries?: string[];
+  webSources?: WebSource[];
+  webError?: string;
   trace: string[];
   plan?: PlanStep[];
-  skills?: string[];
   configVersion: number;
   template?: Template;
   model: string | null;
   level: string;
-  mode: "example" | "local" | "gemini";
+  mode: "example" | "local" | "gemini" | "voice";
+  interrupted?: boolean;
   meter?: Meter;
   tables?: RichTableData[];
   charts?: ChartData[];
   document?: CompiledDocument;
+};
+
+export type DetachedDoc = {
+  id: number;
+  name: string;
+  mime: string;
+  pages: number;
+  note?: string;
 };
 
 export type Session = {
@@ -132,6 +167,8 @@ export type Session = {
   revision: number;
   selected: number[];
   docs: Doc[];
+  detachedDocs?: DetachedDoc[];
+  retrievalDocs?: Doc[];
   folders?: Folder[];
   turns: Turn[];
 };
@@ -142,13 +179,14 @@ export type Config = {
   model: string;
   level: string;
   tools: string[];
-  semantic: boolean;
 };
 
 export type ApiKeyStatus = {
   configured: boolean;
   source: "app" | "env" | "dotenv" | "none";
   masked: string;
+  provider?: "tavily" | "gemini" | "none";
+  tavilyConfigured?: boolean;
 };
 
 export type MatterSummary = {
@@ -159,11 +197,6 @@ export type MatterSummary = {
   folderCount?: number;
 };
 
-export type AgentBlueprint = {
-  tools: { id: string; name: string; category: string; desc: string }[];
-  skills: { id: string; name: string; trigger: string; desc: string }[];
-};
-
 export type Studio = {
   matters: MatterSummary[];
   sessions: { id: number; matter: number; title: string }[];
@@ -171,18 +204,18 @@ export type Studio = {
   templates: Template[];
   online: boolean;
   apiKey: ApiKeyStatus;
+  webSearch: ApiKeyStatus;
   models: Record<string, string>;
   levels: Record<string, string>;
   tools: Record<string, string>;
-  agentBlueprint?: AgentBlueprint;
 };
 
-export async function api<T>(
+async function apiResponse(
   url: string,
   method = "GET",
   body?: unknown,
   signal?: AbortSignal,
-): Promise<T> {
+): Promise<Response> {
   const form = body instanceof FormData;
   const res = await fetch("/api" + url, {
     method,
@@ -198,7 +231,74 @@ export async function api<T>(
         : "Richiesta non riuscita (" + res.status + ").",
     );
   }
-  return res.json();
+  return res;
+}
+
+export async function api<T>(...args: Parameters<typeof apiResponse>): Promise<T> {
+  return (await apiResponse(...args)).json();
+}
+
+export type StreamPhase =
+  | "preparing"
+  | "planning"
+  | "searching"
+  | "retrieving"
+  | "generating"
+  | "verifying"
+  | "retrying";
+type PreviewEvent =
+  | { event: "phase"; value: StreamPhase }
+  | { event: "delta"; value: string };
+type ReplyEvent = PreviewEvent
+  | { event: "done"; value: Session }
+  | { event: "error"; value: string };
+
+export async function streamReply(
+  session: number,
+  payload: unknown,
+  preview: (event: PreviewEvent) => void,
+  signal: AbortSignal,
+): Promise<Session> {
+  const response = await apiResponse(`/sessions/${session}/send-stream`, "POST", payload, signal);
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+  if (!reader) throw new Error("Flusso di risposta non disponibile.");
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const frames = (buffer + value).split("\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        if (!frame.trim()) continue;
+        const message = JSON.parse(frame) as ReplyEvent;
+        if (message.event === "done") return message.value;
+        if (message.event === "error") throw new Error(message.value);
+        preview(message);
+      }
+    }
+    throw new Error("La risposta si è interrotta. Riprova.");
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Chiave di idempotenza ricavata dal contenuto del messaggio: un reinvio identico
+ * dopo un errore riusa la stessa chiave (il server non duplica il turno), mentre un
+ * contenuto diverso - o un turno in piu' in conversazione - ne produce una nuova.
+ */
+export function nonceFor(payload: unknown): string {
+  const text = JSON.stringify(payload) ?? "";
+  let hash = 0x811c9dc5;
+  let mix = 0x01000193;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    hash = Math.imul(hash ^ code, 0x01000193) >>> 0;
+    mix = Math.imul(mix ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0") + mix.toString(16).padStart(8, "0");
 }
 
 export const err = (e: unknown) =>

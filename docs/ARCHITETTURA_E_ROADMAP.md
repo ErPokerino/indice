@@ -1,89 +1,25 @@
-# Analisi UX-UI, Proposte Funzionali (Benchmark Legora) e Architettura dell'Orchestratore Agentico
+# Architettura e roadmap di Indice
 
-## 1. Analisi UX-UI e Migliorie Implementate
+Per la guida completa al funzionamento applicativo, ai tool e al Retrieval agentico vedi [DOCUMENTAZIONE_FUNZIONALE.md](file:///c:/Users/ASUS/Desktop/poc/legal/docs/DOCUMENTAZIONE_FUNZIONALE.md) e il diagramma [flusso-indice.svg](file:///c:/Users/ASUS/Desktop/poc/legal/docs/flusso-indice.svg).
 
-### Punti di forza della base iniziale
-- **Layout tri-colonna orientato alla verifica**: barra laterale pratiche/chat, conversazione centrale, ispettore documentale destro con evidenziazione delle coordinate esatte nel PDF e nelle celle Excel/CSV.
-- **Trasparenza delle fonti**: citazioni inline cliccabili `[1]` e pannello *Dettagli* con traccia e versione del prompt.
+## Cosa succede quando invii un messaggio
 
-### Criticità rilevate e interventi applicati
-| Area | Criticità iniziale | Intervento UX-UI realizzato |
-| --- | --- | --- |
-| **Configurazione Chiave API** | Modificabile solo editando `.env` su disco | Sezione dedicata in *Configurazione → Assistente* con input mascherato, mostra/nascondi, salvataggio persistente su DB locale, test connessione live e rimozione immediata. Indicatore di stato cliccabile nella sidebar. |
-| **Terminologia modelli** | "Archetipi" risultava astratto per il professionista legale | Rinominato in **Modelli di documenti**, con categorie legali (`Corrispondenza`, `Contrattualistica`, `Contenzioso`, `Pareri`, `Compliance`), ricerca, filtro per categoria, attributi flessibili (tono, destinatario, giurisdizione, regole clausole, coppie personalizzate) ed **esempi allegabili** (file o testo). |
-| **Compilazione in chat** | Il modello selezionato veniva usato come semplice blocco di sistema senza barra di lavoro | Aggiunta **barra documento attivo** sopra il compositore con toggle *Mantieni attivo* per il raffinamento multi-turno, pannello rapido dei campi, card dedicata del documento compilato con stato campi completi/mancanti ed esportazione diretta in **DOCX**, **Markdown** e **Copia**. |
-| **Cartelle di retrieval** | Solo upload file singoli, nessuna visibilità su cartelle locali | Nuovo pannello **Cartelle retrieval** accessibile da sidebar, compositore e inspector (`tab Cartelle`) con browser di directory integrato, stato attiva/in pausa, inclusione sottocartelle, sincronizzazione incrementale e badge di provenienza sui documenti. |
-| **Resa dati in chat** | Solo testo e tabelle Markdown statiche | Nuovi componenti **RichTable** (ordinamento, filtro, badge rischio, esportazione CSV) e **ChartCard** SVG nativi (`bar`, `horizontal_bar`, `line`, `donut`, `timeline`), più selettore *Formato risposta* (`Auto`, `Tabella`, `Grafico`, `Documento`). |
-| **Gestione ciclo di vita** | Impossibile eliminare pratiche, conversazioni o documenti | Azioni di eliminazione accessibili (su hover/focus) con modale di conferma sicura (`ConfirmModal`) e gestione pulita dello stato vuoto (0 pratiche). |
-| **Responsività e accessibilità** | Textarea rigida a 44px, tabelle non scrollabili su schermi stretti | Textarea auto-espandibile fino a 200px, wrapper `.table-scroll` su tutte le tabelle, focus ring coerenti, stato di lavorazione esplicito e zero overflow orizzontale fino a 320px. |
+- **Contesto.** Indice invia configurazione, cronologia della conversazione, documenti selezionati nella scheda **Contesto** (PDF/immagini anche scansionati letti in modo multimodale da Gemini) e, se applicabile, istruzioni, campi ed esempi del modello di documento. **Affina in chat** include il testo corrente della bozza, anche prima del salvataggio, nel prossimo messaggio. Durante la digitazione, la stima dei token si svolge in locale.
+- **Orchestratore e Strumenti.** In **Configurazione → Strumenti** (e tramite i pulsanti rapidi **Web** / **Retrieval** sotto al compositore) l'utente abilita o disabilita i tool a disposizione dell'orchestratore:
+  - **Ricerca web (`web`):** se attivo, l'orchestratore decide autonomamente se servono informazioni esterne aggiornate, genera 1–3 query mirate (senza esporre dati riservati) e interroga **Google Search nativo tramite Gemini** (attivo di default con la chiave Gemini) oppure **Tavily** (se configurata una chiave `tvly-` opzionale in **Configurazione → Integrazioni**), aggiungendo fino a 8 fonti con link cliccabili (`[Web N]`) nel contesto. Eventuali errori di ricerca vengono mostrati direttamente nella risposta.
+  - **Retrieval (`retrieval`):** se attivo e ci sono cartelle attive nell'area **Retrieval**, l'orchestratore lancia il sub-agente veloce (`server/retrieval.py`) che esplora l'indice locale SQLite FTS5 + TOC con i 4 micro-tool (`browse_library`, `get_outline`, `search_text`, `read_pages`) e porta nel turno solo catalogo e pagine mirate con citazioni verificabili (`[N]`).
+- **Generazione e verifica.** Il modello usa il livello di pensiero scelto per la chat (predefinito **Basso**). Il risultato applica le regole per le citazioni (`[sID]` per i documenti nel contesto e le pagine Retrieval con 1 riferimento per documento a fondo risposta e indici `[N]` nel testo, `[wID]` per le fonti web) e verifica le citazioni prima del salvataggio del turno.
+- **Cache.** Istruzioni e documenti nel contesto precedono le parti che cambiano a ogni turno, consentendo a Gemini 4 di riutilizzare il prefisso tramite cache implicita.
 
----
+## Area Retrieval (Agentico Veloce — Attivo)
 
-## 2. Proposte di Miglioramenti Funzionali (Standard Legora & Legal-Tech)
+L'area **Retrieval** consente di sfogliare il filesystem locale (visualizzando sia sottocartelle sia file presenti a quel livello) e collegare cartelle alla pratica con stato *Attiva/Pausa*, indicizzazione incrementale in background su SQLite FTS5 + TOC dei capitoli e apertura diretta delle pagine citate dal file originale su disco senza copiarlo in **Contesto**.
 
-Confrontando **Indice** con piattaforme enterprise come **Legora** (ex Leya), Harvey e CoCounsel, emergono le seguenti direttrici evolutive prioritarie:
+## Roadmap
 
-1. **Tabular Review Multi-Documento (Griglia Due Diligence)**:
-   - Matrice dove le **righe** rappresentano i documenti di un fascicolo o cartella (es. 50 contratti fornitori) e le **colonne** rappresentano quesiti strutturati (Legge applicabile, Foro, Preavviso, Cap di responsabilità, Rinnovo tacito).
-   - Ogni cella contiene valore estratto + confidenza + citazione cliccabile verso il PDF originale, con stati di revisione umana (*Da verificare*, *Approvato*, *Bloccato*) e export Excel multi-foglio.
-2. **Playbook di Studio & Redlining Contrattuale**:
-   - Definizione di *Playbook* per tipologia contrattuale con: posizione ideale, posizioni di fallback accettabili e *red flag* inaccettabili.
-   - Confronto automatico della bozza ricevuta dalla controparte rispetto al Playbook, con generazione di controproposte di clausole e **Add-in Microsoft Word** per applicare revisioni (*Track Changes*) e commenti direttamente in Word.
-3. **Workflow Agentici No-Code Componibili**:
-   - Pipeline multi-step salvabili e riutilizzabili per pratica (es. *Intake VDR → Estrazione date/scadenze → Verifica conformità GDPR/DPA → Compilazione Red Flag Report → Nota al cliente*).
-4. **GraphRAG & Registro Entità/Scadenze**:
-   - Grafo locale delle relazioni tra società, legali rappresentanti, contratti base, addendum modificativi e scadenze contrattuali, per rispondere con certezza a catene di modifiche (*Addendum 2 modifica Addendum 1 che modifica Art. 8 del Contratto*).
-5. **Connettori Enterprise, OCR & Audit Trail**:
-   - Connettori in sola lettura verso **iManage**, **SharePoint/OneDrive**, **Google Drive**, **PostgreSQL** e portali PEC/PST.
-   - Pipeline **Document AI / OCR** per fascicoli scansionati con mantenimento delle coordinate `rects`.
-   - Registro audit immutabile (chi ha interrogato cosa, quale versione del modello/prompt, quali fonti sono state citate) ed export fascicoli.
-
----
-
-## 3. Architettura dell'Orchestratore Agentico Multi-Retrieval
-
-### Principio di funzionamento
-Una richiesta legale reale richiede spesso **contemporaneamente** strategie di recupero diverse sullo stesso turno: ad esempio, *"Riportami l'art. 8 del Contratto, riassumi l'Addendum, verifica il prezzo in Prezzi!B2 e valuta i rischi sul recesso"*. Un singolo retriever (solo vettoriale o solo regex) fallisce su almeno una parte della richiesta.
-
-```mermaid
-flowchart LR
-    U["Richiesta utente + Modello + Contesto chat"] --> P["1. Intent & Decomposition Planner"]
-    P --> R1["exact_clause: Art. 8"]
-    P --> R2["document_summary: Addendum"]
-    P --> R3["cell_range: Prezzi!B2"]
-    P --> R4["semantic_concept: Rischi recesso"]
-    R1 --> F["2. Context Fusion & Provenance"]
-    R2 --> F
-    R3 --> F
-    R4 --> F
-    F --> S["3. Modular Skills Engine"]
-    S --> G["4. Grounded Synthesis (Testo / Tabella / Grafico / Documento)"]
-    G --> V["5. Citation & Schema Verifier"]
-    V -->|"Citazione invalida (retry)"| G
-    V -->|"Verificato"| O["Risposta finale con fonti cliccabili"]
-```
-
-### I 5 Stadi della Pipeline (`server/orchestrator.py` + `server/assistant.py`)
-1. **Intent & Decomposition Planner (`plan_turn`)**:
-   - In modalità Gemini usa `PLAN_SCHEMA` (structured JSON) per scomporre la domanda in sub-task tipizzati; in modalità locale (e come rete di sicurezza deterministica) applica regole multi-intento che generano simultaneamente più task senza che la presenza di un numero d'articolo annulli la ricerca semantica o il riassunto.
-2. **Multi-Strategy Retrieval Router (`execute_plan`)**:
-   - Esegue i sub-task sui retriever specializzati rispettando i limiti delle cartelle attive (`enabled = 1`):
-     - `exact_clause`: ricerca puntuale per articolo (`Art. 8`) e frasi letterali tra virgolette, includendo i commi adiacenti.
-     - `cell_range`: risoluzione diretta di celle e intervalli Excel/CSV (`Prezzi!A2:B2`).
-     - `semantic_concept`: fusione ibrida BM25 (SQLite FTS5) + Gemini Embedding (`gemini-embedding-2`) tramite Reciprocal Rank Fusion.
-     - `document_summary`: estrazione mirata dei blocchi strutturali (`Art.`, `Premesse`, `Oggetto`, `Tabella`) per sintetizzare un intero documento.
-     - `full_document`: caricamento integrale/multimodale (PDF nativi, immagini o tutti i passaggi).
-3. **Context Fusion & Provenance Tagging**:
-   - Deduplica i chunk per `id`, costruisce il catalogo delle fonti numerato e registra in `plan_steps` ogni strategia eseguita, query, filtro documento e numero di risultati.
-4. **Modular Skills Engine (`AGENT_SKILLS`)**:
-   - `citation_grounding` (sempre attiva): impone marcatori `[sID]` e citazione letterale.
-   - `clause_comparison`: attiva su più fonti/addendum per distinguere decorrenze e prevalenza.
-   - `legal_drafting`: attiva con un modello di documento; inietta struttura, regole clausole, attributi personalizzati, esempi di riferimento (solo stile/struttura) e istruzioni cumulative della chat.
-   - `tabular_analytics`: attiva su richieste comparative, quantitative o cronologiche per popolare `tables` e `charts`.
-5. **Citation & Schema Verifier (`verify`)**:
-   - Verifica che ogni `[sID]` corrisponda a un chunk presente nel catalogo del turno e che la `quote` sia effettivamente contenuta nel testo originale (con retry automatico verso Gemini in caso di errore di citazione).
-
-### Estensioni future dell'Orchestratore
-- **Tool di calcolo termini e interessi legali** (scadenzario processuale/civile deterministico con festività italiane).
-- **Tool di confronto diff/redline deterministico** tra versioni di clausole (word-level diff).
-- **Sub-agent paralleli Map-Reduce** per l'estrazione Tabular Review su 100+ documenti con aggregazione finale.
+| Priorità | Requisiti aperti |
+| --- | --- |
+| Prossimo | **OCR opzionale** sui PDF scansionati per abilitare ricerca lessicale (`search_text`) e highlight dei passaggi sulla pagina. |
+| Dopo | Modalità **ricerca approfondita** multi-passo su grandi archivi documentali. |
+| Dopo | Revisione tabellare multi-documento con approvazione per cella ed export Excel. |
+| Dopo | Versioni documentali citabili, confronto clausole e revisione da playbook. |

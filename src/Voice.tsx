@@ -1,0 +1,242 @@
+import { useEffect, useRef, useState } from "react";
+import { AudioLines, Mic, MicOff, PhoneOff } from "lucide-react";
+import { LiveCall } from "./LiveCall";
+import { api, err, type Turn } from "./types";
+import { Modal } from "./ui";
+
+export function VoicePanel({ sessionId, online, saved, configure, close }: {
+  sessionId: number;
+  online: boolean;
+  saved: () => void;
+  configure: () => void;
+  close: () => void;
+}) {
+  const [stage, setStage] = useState<"idle" | "connecting" | "live">("idle");
+  const [speaking, setSpeaking] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [issue, setIssue] = useState("");
+  const [lines, setLines] = useState({ user: "", assistant: "" });
+  const newTurn = useRef(false);
+  const call = useRef<LiveCall | null>(null);
+  const supported = typeof navigator.mediaDevices?.getUserMedia === "function" &&
+    typeof AudioContext !== "undefined" && typeof AudioWorkletNode !== "undefined";
+
+  function start() {
+    if (call.current || !supported || !online) return;
+    setIssue("");
+    setMuted(false);
+    setSpeaking(false);
+    setLines({ user: "", assistant: "" });
+    setStage("connecting");
+    try {
+      call.current = new LiveCall({
+        ready: () => setStage("live"),
+        speaking: setSpeaking,
+        words: (speaker, fragment) => {
+          const reset = newTurn.current;
+          newTurn.current = false;
+          setLines((previous) => {
+            const next = reset ? { user: "", assistant: "" } : { ...previous };
+            next[speaker] += fragment;
+            return next;
+          });
+        },
+        turn: () => { newTurn.current = true; },
+        saved,
+        failure: (message) => { call.current = null; setStage("idle"); setIssue(message); },
+      });
+      void call.current.start(sessionId);
+    } catch {
+      call.current = null;
+      setStage("idle");
+      setIssue("Il browser non è riuscito ad aprire il dispositivo audio.");
+    }
+  }
+
+  useEffect(() => {
+    if (online && supported) start();
+    return () => {
+      call.current?.stop();
+      call.current = null;
+    };
+  }, [sessionId, online, supported]);
+  const status = stage === "idle" ? (issue ? "Chiamata non attiva" : "Connessione in corso…") : stage === "connecting" ? "Connessione in corso…"
+    : speaking ? "Indice sta parlando" : muted ? "Microfono in pausa" : "Indice ti ascolta";
+
+  return (
+    <Modal title="Parla con Indice" className="voice-dialog"
+      description="Parla liberamente. Puoi interrompere Indice e fare subito un’altra domanda." onClose={close}>
+      <div className="voice-stage" data-active={stage === "live"} data-speaking={speaking}>
+        <div className="voice-wave" aria-hidden="true">{[10, 22, 35, 18, 41, 29, 13].map((height, i) =>
+          <i key={i} style={{ height, animationDelay: (i * -0.13) + "s" }} />)}</div>
+        <strong role="status">{status}</strong>
+      </div>
+      {(lines.user || lines.assistant) && <div className="voice-lines" aria-label="Trascrizione in diretta">
+        {lines.user && <p><b>Tu</b>{lines.user}</p>}
+        {lines.assistant && <p><b>Indice</b>{lines.assistant}</p>}
+      </div>}
+      <p className="voice-note">{!online ? "Collega Gemini per avviare la conversazione vocale." : !supported
+        ? "Apri Indice su localhost o HTTPS con un browser che supporta l’audio in diretta."
+        : "Gemini riceve l’audio in diretta. I turni trascritti restano nella chat."}</p>
+      {issue && <p role="alert">{issue}</p>}
+      <footer className="actions">
+        {!online ? <button className="primary" onClick={configure}>Configura Gemini</button> :
+          stage === "idle" ? (issue ? <button className="primary" disabled={!supported} onClick={start}>
+            <AudioLines size={16} />Riprova la chiamata</button> : null) :
+          <>
+            {stage === "live" && <button className="outline" aria-pressed={muted} onClick={() => {
+              call.current?.mute(!muted); setMuted(!muted);
+            }}>{muted ? <MicOff size={16} /> : <Mic size={16} />}{muted ? "Riattiva microfono" : "Silenzia microfono"}</button>}
+            <button className="danger-btn" onClick={close}><PhoneOff size={16} /> Termina</button>
+          </>}
+      </footer>
+    </Modal>
+  );
+}
+
+type DictationState = "idle" | "recording" | "sending";
+const DICTATION_LIMIT_MS = 90_000;
+
+/** Dettatura dal microfono: l'audio viene trascritto dal backend e scritto nel compositore. */
+export function useDictation(
+  sessionId: number | undefined,
+  insert: (text: string) => void,
+  onError: (message: string) => void,
+) {
+  const [state, setState] = useState<DictationState>("idle");
+  const recorder = useRef<MediaRecorder | null>(null);
+  const supported =
+    typeof navigator.mediaDevices?.getUserMedia === "function" &&
+    typeof window.MediaRecorder !== "undefined";
+
+  useEffect(() => stop, [sessionId]);
+
+  function stop() {
+    const device = recorder.current;
+    if (device && device.state === "recording") device.stop();
+  }
+
+  async function start() {
+    if (!sessionId || !supported || state !== "idle") return;
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      onError("Consenti l’accesso al microfono per dettare il messaggio.");
+      return;
+    }
+    const type = ["audio/webm", "audio/ogg", "audio/mp4"].find((candidate) =>
+      MediaRecorder.isTypeSupported(candidate),
+    );
+    if (!type) {
+      stream.getTracks().forEach((track) => track.stop());
+      onError("Questo browser non registra un formato audio supportato.");
+      return;
+    }
+    const chunks: Blob[] = [];
+    const device = new MediaRecorder(stream, { mimeType: type });
+    recorder.current = device;
+    device.ondataavailable = (event) => {
+      if (event.data.size) chunks.push(event.data);
+    };
+    device.onstop = () => {
+      stream.getTracks().forEach((track) => track.stop());
+      recorder.current = null;
+      const audio = new Blob(chunks, { type });
+      if (!audio.size) {
+        setState("idle");
+        onError("Registrazione troppo breve. Riprova e parla per qualche secondo.");
+        return;
+      }
+      setState("sending");
+      const payload = new FormData();
+      payload.set("audio", audio, "dettatura");
+      api<{ text: string }>(`/sessions/${sessionId}/transcribe`, "POST", payload)
+        .then((result) => {
+          if (result.text.trim()) insert(result.text.trim());
+          else onError("Non ho rilevato parole nella registrazione.");
+        })
+        .catch((e) => onError(err(e)))
+        .finally(() => setState("idle"));
+    };
+    device.start();
+    setState("recording");
+    window.setTimeout(() => {
+      if (recorder.current === device) stop();
+    }, DICTATION_LIMIT_MS);
+  }
+
+  return {
+    state,
+    supported,
+    toggle: () => {
+      if (state === "recording") stop();
+      else void start();
+    },
+  };
+}
+
+export function useReplyVoice(sessionId: number | undefined, onError: (message: string) => void) {
+  const [playing, setPlaying] = useState<number | null>(null);
+  const active = useRef<symbol | null>(null);
+  const synth = window.speechSynthesis;
+
+  useEffect(() => {
+    setPlaying(null);
+    return () => {
+      const wasPlaying = active.current !== null;
+      active.current = null;
+      if (wasPlaying) synth?.cancel();
+    };
+  }, [sessionId, synth]);
+
+  function stop() {
+    const wasPlaying = active.current !== null;
+    active.current = null;
+    if (wasPlaying) synth?.cancel();
+    setPlaying(null);
+  }
+
+  function play(turn: Turn) {
+    const stopping = playing === turn.id;
+    stop();
+    if (stopping) return;
+
+    const text = turn.text
+      .replace(/\`\`\`[\s\S]*?\`\`\`/g, " ")
+      .replace(/\[(?:Web )?\d+\]/g, "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[#*_\`|]/g, "")
+      .replace(/\s+/g, " ");
+    const chunks = text.trim().match(/.{1,200}(?:\s|$)|.{1,200}/g) ?? [];
+    if (!chunks.length) return;
+    const run = Symbol();
+    active.current = run;
+    setPlaying(turn.id);
+    let index = 0;
+    function speakNext() {
+      if (active.current !== run) return;
+      const text = chunks[index++];
+      if (!text) {
+        active.current = null;
+        setPlaying(null);
+        return;
+      }
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = document.documentElement.lang || "it";
+      const voice = synth.getVoices().find((item) => item.localService && item.lang.startsWith(utterance.lang));
+      if (voice) utterance.voice = voice;
+      utterance.onend = speakNext;
+      utterance.onerror = () => {
+        if (active.current !== run) return;
+        active.current = null;
+        setPlaying(null);
+        onError("La lettura vocale non è disponibile nel browser.");
+      };
+      synth.speak(utterance);
+    }
+    speakNext();
+  }
+
+  return { playing, stop, play: synth && typeof SpeechSynthesisUtterance !== "undefined" ? play : undefined };
+}
