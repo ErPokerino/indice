@@ -947,6 +947,8 @@ def sync_matter_folder(m: int, fid: int):
         if folder["matter"] != m:
             raise HTTPException(404, "Cartella non appartenente alla pratica.")
         summary, old_files = sync_folder(con, folder)
+        # Sincronizzazione chiesta a mano: si rilegge tutto, senza fidarsi di data e dimensione.
+        retrieval.request_full_recheck(con, fid)
         updated_folder = _serialize_folder(must(con, "matter_folders", fid))
     prune_cached_files(old_files)
     retrieval.schedule_folder_index(fid)

@@ -24,6 +24,10 @@ from .store import data_dir, db, dump, key, rows
 RETRIEVAL_CHUNK_OFFSET = 1_000_000_000
 MAX_INDEX_FILES = 1000
 MAX_INDEX_FILE_BYTES = 100 * 1024 * 1024
+# Una cartella già pronta viene riverificata solo se l'ultimo controllo è vecchio:
+# riconoscere un file invariato costa poco (dimensione e data), ma percorrere
+# l'albero delle sottocartelle no, quindi non va rifatto a ogni domanda.
+RESCAN_AFTER_SECONDS = 180.0
 # Lo scout del Retrieval resta sul modello veloce a livello "low" anche in chat Neon.
 SCOUT_MODEL = "gemini-4-hydrogen"
 
@@ -121,6 +125,35 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _stale_since(last_sync: str | None, seconds: float = RESCAN_AFTER_SECONDS) -> bool:
+    """Vero quando l'ultima verifica della cartella è più vecchia della soglia."""
+    if not last_sync:
+        return True
+    try:
+        stamp = datetime.fromisoformat(last_sync)
+    except ValueError:
+        return True
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - stamp).total_seconds() >= seconds
+
+
+def _mark_folder_failed(folder_id: int, expected_dir: str, error: BaseException):
+    """Un guasto imprevisto non deve lasciare la cartella ferma su «indicizzazione»."""
+    if str(data_dir()) != expected_dir:
+        return
+    message = f"Indicizzazione interrotta da un errore inatteso: {error}".strip()[:300]
+    try:
+        with db() as con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "UPDATE matter_folders SET index_status='error', index_error=? WHERE id=?",
+                (message, folder_id),
+            )
+    except Exception:
+        pass
+
+
 def _worker_loop():
     while True:
         task = _INDEX_QUEUE.get()
@@ -132,8 +165,8 @@ def _worker_loop():
                     continue
                 _ACTIVE_FOLDERS.add(task)
             index_folder(fid, expected_dir=expected_dir)
-        except Exception:
-            pass
+        except Exception as error:
+            _mark_folder_failed(fid, expected_dir, error)
         finally:
             with _INDEX_EVENT:
                 _ACTIVE_FOLDERS.discard(task)
@@ -186,17 +219,12 @@ def stop_all_indexing(wait_seconds: float = 5.0):
 
 
 def schedule_pending_folders():
+    """All'avvio riverifica ogni cartella attiva: i file aggiunti o modificati
+    mentre l'app era chiusa entrano nell'indice, e quelli illeggibili al giro
+    precedente (ad esempio aperti in un altro programma) vengono ritentati."""
     try:
         with db() as con:
-            pending = rows(
-                con,
-                """SELECT id FROM matter_folders WHERE enabled=1 AND (
-                       index_status IN ('idle', 'indexing', 'error') OR
-                       (index_status='ready' AND EXISTS (
-                           SELECT 1 FROM retrieval_docs WHERE folder_id=matter_folders.id AND digest=''
-                       ))
-                   )""",
-            )
+            pending = rows(con, "SELECT id FROM matter_folders WHERE enabled=1 ORDER BY id")
     except Exception:
         return
     for row in pending:
@@ -207,7 +235,7 @@ def ensure_matter_indexed(matter_id: int, wait_seconds: float = 20.0):
     with db() as con:
         enabled = rows(
             con,
-            "SELECT id, index_status FROM matter_folders WHERE matter=? AND enabled=1",
+            "SELECT id, index_status, last_sync FROM matter_folders WHERE matter=? AND enabled=1",
             (matter_id,),
         )
     if not enabled:
@@ -215,7 +243,9 @@ def ensure_matter_indexed(matter_id: int, wait_seconds: float = 20.0):
     d_str = str(data_dir())
     target_tasks = {(f["id"], d_str) for f in enabled}
     for f in enabled:
-        if f["index_status"] == "idle":
+        # Oltre alle cartelle ancora da fare, si riverificano quelle controllate
+        # troppo tempo fa: così una domanda trova anche i file arrivati nel frattempo.
+        if f["index_status"] == "idle" or _stale_since(f["last_sync"]):
             schedule_folder_index(f["id"])
 
     deadline = time.monotonic() + wait_seconds
@@ -406,10 +436,20 @@ def _extract_for_index(raw: bytes, ext: str) -> tuple[list[tuple[int, str, str, 
     return _pack_virtual_pages(lines, "Sezione") or [(1, "Testo 1", content[:2800], 0)], outline[:250]
 
 
-def _scan_folder_files(root: Path, recursive: bool) -> list[tuple[str, Path, str, int, float]]:
+def _scan_folder_files(
+    root: Path, recursive: bool
+) -> tuple[list[tuple[str, Path, str, int, float]], bool]:
+    """Elenca i file indicizzabili. Il secondo valore dice se qualcosa non si è
+    potuto leggere: in quel caso l'elenco è incompleto e non va preso come la
+    fotografia completa della cartella."""
     found: list[tuple[str, Path, str, int, float]] = []
+    incomplete = False
     if recursive:
-        for dirpath, dirnames, filenames in os.walk(root):
+        def unreadable(_error: OSError):
+            nonlocal incomplete
+            incomplete = True
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
             for fname in sorted(filenames):
                 if fname.startswith(".") or fname.startswith("~$"):
@@ -421,11 +461,12 @@ def _scan_folder_files(root: Path, recursive: bool) -> list[tuple[str, Path, str
                 try:
                     st = p.stat()
                 except OSError:
+                    incomplete = True
                     continue
                 rel = str(p.relative_to(root)).replace("\\", "/")
                 found.append((rel, p, MIME[ext], st.st_size, st.st_mtime))
                 if len(found) > MAX_INDEX_FILES:
-                    return found
+                    return found, incomplete
     else:
         for p in sorted(root.iterdir(), key=lambda x: x.name.lower()):
             if not p.is_file() or p.name.startswith(".") or p.name.startswith("~$"):
@@ -436,11 +477,38 @@ def _scan_folder_files(root: Path, recursive: bool) -> list[tuple[str, Path, str
             try:
                 st = p.stat()
             except OSError:
+                incomplete = True
                 continue
             found.append((p.name, p, MIME[ext], st.st_size, st.st_mtime))
             if len(found) > MAX_INDEX_FILES:
-                return found
-    return found
+                return found, incomplete
+    return found, incomplete
+
+
+def _unchanged_on_disk(prev: dict | None, size: int, mtime: float) -> bool:
+    """Riconosce un file già indicizzato e intatto senza rileggerlo dal disco.
+
+    Dimensione e data di modifica bastano a dire che non è cambiato: l'impronta
+    SHA-256 richiederebbe di rileggere ogni byte di ogni file a ogni verifica.
+    Chi è cambiato, o non è stato indicizzato bene, passa comunque dall'impronta.
+    """
+    return bool(
+        prev
+        and prev["digest"]
+        and not prev["error"]
+        and int(prev["size"] or 0) == size
+        and float(prev["mtime"] or 0) == mtime
+    )
+
+
+def request_full_recheck(con, folder_id: int):
+    """Annulla la data memorizzata, così la prossima indicizzazione rilegge ogni file.
+
+    Serve a «Sincronizza ora»: la verifica automatica si fida di dimensione e data,
+    quindi il controllo richiesto a mano resta l'unico modo di accorgersi di un file
+    riscritto senza che nessuna delle due sia cambiata.
+    """
+    con.execute("UPDATE retrieval_docs SET mtime=-1 WHERE folder_id=?", (folder_id,))
 
 
 def _aborted(folder_id: int, expected_dir: str | None) -> bool:
@@ -492,7 +560,7 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
         return {"indexedFiles": 0, "indexedPages": 0, "status": "error", "error": msg}
 
     try:
-        disk_files = _scan_folder_files(root, bool(folder["recursive"]))
+        disk_files, scan_incomplete = _scan_folder_files(root, bool(folder["recursive"]))
     except OSError as e:
         msg = f"Errore lettura cartella: {e}"
         with db() as con:
@@ -508,6 +576,10 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
     disk_files = disk_files[:MAX_INDEX_FILES]
     disk_by_rel = {item[0]: item for item in disk_files}
     removed_ids = [doc["id"] for rel, doc in existing.items() if rel not in disk_by_rel]
+    if removed_ids and scan_incomplete:
+        # La cartella non si è letta per intero: un file che non compare potrebbe
+        # essere ancora al suo posto, quindi resta nell'indice invece di sparire.
+        removed_ids = []
     if removed_ids:
         with db() as con:
             con.execute("BEGIN IMMEDIATE")
@@ -527,6 +599,8 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
         if _aborted(folder_id, expected_dir):
             return {"indexedFiles": 0, "indexedPages": 0, "status": "cancelled"}
         prev = existing.get(rel)
+        if _unchanged_on_disk(prev, size, mtime):
+            continue
         ext = path.suffix.lower()
         doc_error = ""
         digest = ""
@@ -625,10 +699,15 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
             (folder_id,),
         ).fetchone()
         failures = rows(con, "SELECT rel_path, error FROM retrieval_docs WHERE folder_id=? AND error<>'' ORDER BY rel_path", (folder_id,))
-        status = "partial" if failures or limited else "ready"
+        status = "partial" if failures or limited or scan_incomplete else "ready"
         issues = [f"{r['rel_path']} · {r['error']}" for r in failures]
         if limited:
             issues.append(f"Raggiunto il limite di {MAX_INDEX_FILES} file. Collega sottocartelle più piccole.")
+        if scan_incomplete:
+            issues.append(
+                "Una parte della cartella non si è potuta leggere: i file già indicizzati sono stati conservati. "
+                "Verifica i permessi o la disponibilità del disco."
+            )
         detail = "\n".join(issues)
         con.execute(
             """UPDATE matter_folders

@@ -3,7 +3,9 @@ import base64
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -766,6 +768,122 @@ class Workflows(unittest.TestCase):
             with db() as con:
                 self.assertEqual(con.execute("SELECT COUNT(*) FROM retrieval_docs WHERE folder_id=?", (fid,)).fetchone()[0], 0)
                 self.assertEqual(con.execute("SELECT COUNT(*) FROM retrieval_fts").fetchone()[0], 0)
+
+    def wait_for_folder(self, ready, timeout=15.0):
+        """Attende il lavoro in background dell'indicizzatore."""
+        folder = None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            folder = self.session_data()["folders"][0]
+            if ready(folder):
+                return folder
+            time.sleep(0.05)
+        self.fail(f"Cartella mai arrivata allo stato atteso: {folder}")
+
+    def test_index_reuses_unchanged_files_and_notices_the_ones_that_changed(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            root = Path(raw_dir)
+            (root / "Contratto.txt").write_text("Preavviso di trenta giorni.", encoding="utf-8")
+            (root / "Allegato.txt").write_text("Allegato tecnico alla fornitura.", encoding="utf-8")
+            fid = self.req("post", "/matters/1/folders", json={"path": raw_dir})["folder"]["id"]
+            retrieval.ensure_matter_indexed(1)
+            self.wait_for_folder(lambda f: f["indexStatus"] == "ready")
+
+            reads = []
+            original = retrieval.read_index_file
+            with patch.object(retrieval, "read_index_file", lambda p: reads.append(Path(p).name) or original(p)):
+                # Niente è cambiato: nessun file va riletto dal disco per calcolarne l'impronta.
+                self.assertEqual(retrieval.index_folder(fid)["status"], "ready")
+                self.assertEqual(reads, [])
+
+                # Un file nuovo entra nell'indice al riavvio dell'app, senza sincronizzazioni a mano.
+                (root / "Penale.txt").write_text("Penale per ritardo: cinquemila euro.", encoding="utf-8")
+                retrieval.schedule_pending_folders()
+                self.wait_for_folder(lambda f: f["indexedFiles"] == 3)
+                self.assertEqual(reads, ["Penale.txt"])
+
+                # Un file modificato viene riletto e reindicizzato; gli altri no.
+                reads.clear()
+                (root / "Contratto.txt").write_text(
+                    "Il preavviso passa a sessanta giorni dalla comunicazione.", encoding="utf-8"
+                )
+                retrieval.index_folder(fid)
+                self.assertEqual(reads, ["Contratto.txt"])
+                with db() as con:
+                    hits = retrieval.tool_search_text(con, 1, "sessanta giorni")
+                self.assertEqual([h["name"] for h in hits["hits"]], ["Contratto.txt"])
+
+                # Una domanda riverifica la cartella controllata troppo tempo prima.
+                reads.clear()
+                (root / "Foro.txt").write_text("Foro competente: Milano.", encoding="utf-8")
+                retrieval.ensure_matter_indexed(1)
+                self.assertEqual(reads, [])
+                with db() as con:
+                    con.execute(
+                        "UPDATE matter_folders SET last_sync='2024-01-01T00:00:00+00:00' WHERE id=?", (fid,)
+                    )
+                retrieval.ensure_matter_indexed(1)
+                self.wait_for_folder(lambda f: f["indexedFiles"] == 4)
+                self.assertEqual(reads, ["Foro.txt"])
+
+                # La sincronizzazione chiesta a mano rilegge tutto, data e dimensione a parte.
+                reads.clear()
+                self.req("post", f"/matters/1/folders/{fid}/sync")
+                self.wait_for_folder(lambda f: f["indexStatus"] == "ready" and f["indexedFiles"] == 4)
+                self.assertEqual(sorted(reads), ["Allegato.txt", "Contratto.txt", "Foro.txt", "Penale.txt"])
+            retrieval.stop_all_indexing()
+
+    def test_unreadable_subfolder_keeps_the_files_already_indexed(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            root = Path(raw_dir)
+            (root / "Citazione.txt").write_text("Atto di citazione in appello.", encoding="utf-8")
+            sub = root / "Riservata"
+            sub.mkdir()
+            (sub / "Perizia.txt").write_text("Perizia riservata di parte.", encoding="utf-8")
+            fid = self.req("post", "/matters/1/folders", json={"path": raw_dir})["folder"]["id"]
+            retrieval.ensure_matter_indexed(1)
+            self.wait_for_folder(lambda f: f["indexedFiles"] == 2)
+
+            real_walk = os.walk
+
+            def blind_walk(top, onerror=None, **kwargs):
+                """La sottocartella diventa illeggibile: os.walk lo segnala e tira avanti."""
+                for dirpath, _dirnames, filenames in real_walk(top, **kwargs):
+                    if onerror:
+                        onerror(PermissionError(13, "Accesso negato", str(sub)))
+                    yield dirpath, [], filenames
+                    return
+
+            with patch("server.retrieval.os.walk", blind_walk):
+                retrieval.index_folder(fid)
+
+            folder = self.session_data()["folders"][0]
+            self.assertEqual(folder["indexStatus"], "partial")
+            self.assertIn("non si è potuta leggere", folder["indexError"])
+            # Il file non più visto resta consultabile invece di essere cancellato dall'indice.
+            self.assertEqual(folder["indexedFiles"], 2)
+            with db() as con:
+                kept = retrieval.tool_search_text(con, 1, "perizia riservata")
+            self.assertEqual([h["name"] for h in kept["hits"]], ["Perizia.txt"])
+            retrieval.stop_all_indexing()
+
+    def test_unexpected_indexing_failure_is_reported_instead_of_hanging(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            (Path(raw_dir) / "Nota.txt").write_text("Nota di studio.", encoding="utf-8")
+            fid = self.req("post", "/matters/1/folders", json={"path": raw_dir})["folder"]["id"]
+            retrieval.ensure_matter_indexed(1)
+            self.wait_for_folder(lambda f: f["indexStatus"] == "ready")
+            failure = sqlite3.OperationalError("database is locked")
+            with patch.object(retrieval, "_scan_folder_files", side_effect=failure):
+                retrieval.schedule_folder_index(fid)
+                folder = self.wait_for_folder(lambda f: f["indexStatus"] == "error")
+            # La cartella non resta in lavorazione e il motivo è leggibile nell'interfaccia.
+            self.assertIn("database is locked", folder["indexError"])
+            self.assertIsNone(folder["indexProgress"])
+            # Al riavvio ci si riprova da soli: l'errore può essere passeggero.
+            retrieval.schedule_pending_folders()
+            self.wait_for_folder(lambda f: f["indexStatus"] == "ready" and not f["indexError"])
+            retrieval.stop_all_indexing()
 
     def test_voice_transcription_does_not_create_turn_or_send_history(self):
         path = f"/api/sessions/{self.session}/transcribe"
