@@ -879,6 +879,11 @@ button svg {
 }
 .answer sup button,
 .inline-cite {
+  /* Il <sup> azzera il line-height per non dilatare le righe: il riferimento se lo
+     riprende, altrimenti il suo riquadro collassa a 2px e resta visibile solo una
+     barretta al posto del numero (bianco su bianco quando la fonte e' attiva). */
+  display: inline-block;
+  line-height: 1.5;
   font-size: 0.69rem;
   font-weight: 650;
   color: var(--blue);
@@ -4029,7 +4034,12 @@ input[type="checkbox"].switch:checked::after {
   margin-top: 6px;
   line-height: 1.5;
 }
-.answer .web-citation {
+.answer .web-citation,
+.rich-table .web-citation {
+  /* Stessa ragione dei riferimenti ai documenti: senza line-height proprio il
+     riquadro cliccabile si riduce a 2px. */
+  display: inline-block;
+  line-height: 1.5;
   margin-left: 2px;
   color: var(--blue);
   white-space: nowrap;

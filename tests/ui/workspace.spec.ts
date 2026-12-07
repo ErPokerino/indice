@@ -22,7 +22,16 @@ test("dalla risposta al documento originale, anche su mobile", async ({
     page.getByRole("button", { name: "Revisione del preavviso", exact: true }).first(),
   ).toBeVisible();
   await expect(page.locator(".citations .source-link")).toHaveCount(2);
-  await page.locator(".answer button", { hasText: "[1]" }).click();
+
+  // Il riferimento in linea deve avere un riquadro vero: col line-height azzerato
+  // ereditato dal <sup> restava alto 2px e si vedeva una barretta al posto del numero.
+  const inlineCite = page.locator(".answer sup button", { hasText: "[1]" }).first();
+  expect((await inlineCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
+  await inlineCite.click();
+  // Anche da attivo (testo bianco su fondo pieno) il numero resta leggibile
+  const activeCite = page.locator(".answer sup button.active-inline-cite").first();
+  await expect(activeCite).toHaveText("[1]");
+  expect((await activeCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
   const pageField = page.getByRole("spinbutton", { name: /Vai alla pagina/ });
   await expect(pageField).toHaveValue("4");
   await expect(page.locator(".reader-page-jump")).toContainText("di 4");
