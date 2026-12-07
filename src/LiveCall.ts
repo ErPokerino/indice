@@ -12,6 +12,7 @@ export class LiveCall {
   private context = new AudioContext();
   private socket?: WebSocket;
   private stream?: MediaStream;
+  private sourceNode?: MediaStreamAudioSourceNode;
   private mic?: AudioWorkletNode;
   private output = new Set<AudioBufferSourceNode>();
   private playbackAt = 0;
@@ -34,7 +35,8 @@ export class LiveCall {
         return;
       }
       this.stream = stream;
-      stream.getAudioTracks()[0].onended = () => this.fail("Il microfono è stato scollegato.");
+      const track = stream.getAudioTracks()[0];
+      if (track) track.onended = () => this.fail("Il microfono è stato scollegato.");
       await this.context.audioWorklet.addModule("/voice-capture.js");
       if (this.closed) return;
       const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/sessions/${session}/voice-live`);
@@ -42,7 +44,8 @@ export class LiveCall {
       socket.binaryType = "arraybuffer";
       this.timeout = window.setTimeout(() => this.fail("Gemini Live non ha risposto in tempo. Riprova."), 30000);
       this.mic = new AudioWorkletNode(this.context, "indice-voice", { numberOfOutputs: 0 });
-      this.context.createMediaStreamSource(stream).connect(this.mic);
+      this.sourceNode = this.context.createMediaStreamSource(stream);
+      this.sourceNode.connect(this.mic);
       this.mic.port.onmessage = ({ data }) => {
         if (this.ready && !this.muted && socket.readyState === WebSocket.OPEN) {
           if (socket.bufferedAmount > 256000) this.fail("La rete è troppo lenta per continuare la chiamata.");
@@ -55,7 +58,13 @@ export class LiveCall {
           this.play(data);
           return;
         }
-        const { event, text } = JSON.parse(data);
+        let parsed: { event?: string; text?: string };
+        try {
+          parsed = JSON.parse(data);
+        } catch {
+          return;
+        }
+        const { event, text = "" } = parsed;
         if (event === "ready") {
           clearTimeout(this.timeout);
           this.ready = true;
@@ -121,6 +130,8 @@ export class LiveCall {
     this.ready = false;
     clearTimeout(this.timeout);
     this.stream?.getTracks().forEach((track) => track.stop());
+    this.sourceNode?.disconnect();
+    this.sourceNode = undefined;
     if (this.mic) { this.mic.port.close(); this.mic.disconnect(); }
     this.silence();
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send("end");

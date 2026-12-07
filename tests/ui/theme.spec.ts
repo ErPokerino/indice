@@ -34,3 +34,26 @@ test("l’aspetto segue il sistema, si cambia da Configurazione e rispetta il co
   const { violations } = await new AxeBuilder({ page }).withRules(["color-contrast", "button-name", "label"]).analyze();
   expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((node) => node.target) }))).toEqual([]);
 });
+
+test("la schermata vuota in tema scuro rispetta il contrasto del marchio", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("indice.guide.v1", "1"));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Configurazione" }).click();
+  const dialog = page.getByRole("dialog", { name: "Configurazione" });
+  await dialog.getByRole("combobox", { name: "Tema dell’interfaccia" }).click();
+  await page.getByRole("option", { name: "Scuro" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  await page.route("**/api/studio", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({ response, json: { ...json, matters: [], sessions: [] } });
+  });
+  await page.reload();
+  await expect(page.locator(".empty-workspace")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const { violations } = await new AxeBuilder({ page }).withRules(["color-contrast", "button-name", "label"]).analyze();
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((node) => node.target) }))).toEqual([]);
+});

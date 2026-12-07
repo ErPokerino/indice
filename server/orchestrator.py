@@ -73,18 +73,18 @@ def interpret(
     return gemini.generate(model, "low", body, PLAN_SCHEMA)
 
 
-def _clean_queries(raw_queries, fallback: str) -> list[str]:
+def _clean_queries(raw_queries) -> list[str]:
     cleaned = []
     seen = set()
-    for item in raw_queries or []:
-        text = " ".join(str(item or "").split())[:300]
+    for item in raw_queries if isinstance(raw_queries, list) else []:
+        if not isinstance(item, str):
+            continue
+        text = " ".join(item.split())[:300]
         if text and text.casefold() not in seen:
             seen.add(text.casefold())
             cleaned.append(text)
         if len(cleaned) == 3:
             break
-    if not cleaned and fallback.strip():
-        cleaned.append(" ".join(fallback.split())[:300])
     return cleaned
 
 
@@ -96,6 +96,7 @@ def plan_turn(
     history: list[dict],
     cfg: dict,
     route_live: bool,
+    reviewed_web_query: str | None = None,
 ):
     tools = set(cfg.get("tools") or [])
     web_enabled = "web" in tools
@@ -145,7 +146,9 @@ def plan_turn(
             if isinstance(route, dict):
                 if "web" in available_tools and route.get("use_web"):
                     use_web = True
-                    web_queries = _clean_queries(route.get("web_queries"), q)
+                    web_queries = _clean_queries(route.get("web_queries"))
+                    if " ".join(q.split())[:300].casefold() in {query.casefold() for query in web_queries}:
+                        web_queries = []
                     web_reason = str(route.get("web_reason") or "Ricerca esterna selezionata dall'orchestratore").strip()
                 if "retrieval" in available_tools and route.get("use_retrieval"):
                     use_retrieval = True
@@ -155,7 +158,6 @@ def plan_turn(
                 r"\b(?:sul web|su internet|online|ricerca web|cerca sul web)\b", q, re.IGNORECASE
             ):
                 use_web = True
-                web_queries = _clean_queries([], q)
                 web_reason = "Richiesta esplicita di ricerca web"
             if "retrieval" in available_tools:
                 q_cf = q.casefold()
@@ -175,6 +177,11 @@ def plan_turn(
                 elif any(re.search(rf"\b{re.escape(tok)}\b", q_cf) for tok in folder_tokens):
                     use_retrieval = True
                     retrieval_reason = "Richiesta coerente con le cartelle Retrieval"
+
+    if route_live and reviewed_web_query and "web" in available_tools:
+        use_web = True
+        web_queries = [reviewed_web_query.strip()]
+        web_reason = "Ricerca confermata dall’utente"
 
     return {
         "model": model,

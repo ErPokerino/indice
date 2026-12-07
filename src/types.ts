@@ -2,6 +2,8 @@ export type Source = {
   id: number;
   doc: number;
   retrievalDocId?: number;
+  digest?: string;
+  copyDocId?: number;
   name: string;
   label: string;
   page: number | null;
@@ -43,10 +45,12 @@ export type Folder = {
   fileCount: number;
   exists: boolean;
   note?: string;
-  indexStatus?: "idle" | "indexing" | "ready" | "error";
+  indexStatus?: "idle" | "indexing" | "ready" | "partial" | "error";
   indexedFiles?: number;
   indexedPages?: number;
   indexError?: string;
+  /** Avanzamento vivo, presente solo mentre il worker sta indicizzando. */
+  indexProgress?: { done: number; total: number } | null;
 };
 
 export type Meter = { used: number; limit: number; estimated: boolean; cached?: number };
@@ -166,6 +170,7 @@ export type Session = {
   level: string;
   revision: number;
   selected: number[];
+  disabledTools: string[];
   docs: Doc[];
   detachedDocs?: DetachedDoc[];
   retrievalDocs?: Doc[];
@@ -225,11 +230,16 @@ async function apiResponse(
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(
-      typeof data.detail === "string"
-        ? data.detail
-        : "Richiesta non riuscita (" + res.status + ").",
-    );
+    let detail = "";
+    if (typeof data.detail === "string") {
+      detail = data.detail;
+    } else if (Array.isArray(data.detail)) {
+      const msgs = data.detail
+        .map((item: { msg?: unknown }) => (typeof item?.msg === "string" ? item.msg : ""))
+        .filter(Boolean);
+      detail = msgs.length ? msgs.join("; ") : "Dati non validi (422).";
+    }
+    throw new Error(detail || "Richiesta non riuscita (" + res.status + ").");
   }
   return res;
 }
@@ -249,9 +259,15 @@ export type StreamPhase =
 type PreviewEvent =
   | { event: "phase"; value: StreamPhase }
   | { event: "delta"; value: string };
+export class WebQueryReview extends Error {
+  constructor(readonly suggestion: string) {
+    super("Verifica il testo della ricerca web.");
+  }
+}
+
 type ReplyEvent = PreviewEvent
   | { event: "done"; value: Session }
-  | { event: "error"; value: string };
+  | { event: "error"; value: string | { code: "review_web_query"; suggestion: string } };
 
 export async function streamReply(
   session: number,
@@ -263,6 +279,13 @@ export async function streamReply(
   const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
   if (!reader) throw new Error("Flusso di risposta non disponibile.");
   let buffer = "";
+  const parseFrame = (raw: string): ReplyEvent => {
+    try {
+      return JSON.parse(raw) as ReplyEvent;
+    } catch {
+      throw new Error("Risposta del server non valida. Riprova.");
+    }
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -271,11 +294,25 @@ export async function streamReply(
       buffer = frames.pop() ?? "";
       for (const frame of frames) {
         if (!frame.trim()) continue;
-        const message = JSON.parse(frame) as ReplyEvent;
+        const message = parseFrame(frame);
         if (message.event === "done") return message.value;
-        if (message.event === "error") throw new Error(message.value);
+        if (message.event === "error") {
+          if (typeof message.value === "string") throw new Error(message.value);
+          if (message.value.code === "review_web_query") throw new WebQueryReview(message.value.suggestion);
+          throw new Error("Richiesta non riuscita.");
+        }
         preview(message);
       }
+    }
+    if (buffer.trim()) {
+      const message = parseFrame(buffer);
+      if (message.event === "done") return message.value;
+      if (message.event === "error") {
+        if (typeof message.value === "string") throw new Error(message.value);
+        if (message.value.code === "review_web_query") throw new WebQueryReview(message.value.suggestion);
+        throw new Error("Richiesta non riuscita.");
+      }
+      preview(message);
     }
     throw new Error("La risposta si è interrotta. Riprova.");
   } finally {
@@ -299,6 +336,33 @@ export function nonceFor(payload: unknown): string {
     mix = Math.imul(mix ^ (code + i), 0x85ebca6b) >>> 0;
   }
   return hash.toString(16).padStart(8, "0") + mix.toString(16).padStart(8, "0");
+}
+
+/** Una cartella e' "in lavorazione" quando il worker la deve ancora finire. */
+export function isFolderIndexing(f: Folder) {
+  return Boolean(
+    f.enabled && f.exists && (f.indexStatus === "idle" || f.indexStatus === "indexing"),
+  );
+}
+
+/** Avanzamento complessivo delle cartelle in lavorazione: null quando non e' ancora misurabile. */
+export function folderIndexingSummary(folders: Folder[]) {
+  const pending = folders.filter(isFolderIndexing);
+  let done = 0;
+  let total = 0;
+  for (const f of pending) {
+    const p = f.indexProgress;
+    if (p && p.total > 0) {
+      done += Math.min(p.done, p.total);
+      total += p.total;
+    }
+  }
+  return {
+    pending,
+    done,
+    total,
+    ratio: total > 0 ? Math.min(1, done / total) : null,
+  };
 }
 
 export const err = (e: unknown) =>

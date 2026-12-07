@@ -20,8 +20,10 @@ import {
   type CompiledDocument,
   type RichTableData,
   type Source,
+  type WebSource,
 } from "./types";
 import { DraftMarkdown, formatDraftLayout } from "./DraftLayout";
+import type { DraftValue } from "./DocumentWorkspace";
 
 const PALETTE = Array.from({ length: 6 }, (_, index) => `var(--chart-${index + 1})`);
 
@@ -32,6 +34,7 @@ function csvEscape(v: string) {
 function renderCellWithCitations(
   cell: string,
   sources: Source[],
+  webSources: WebSource[],
   onSource: (s: Source) => void,
 ) {
   const badgeMatch = cell.trim().match(/^(alto|critico|medio|attenzione|basso|conforme)$/i);
@@ -45,8 +48,25 @@ function renderCellWithCitations(
           : "risk-low";
     return <span className={"status-pill " + cls}>{cell}</span>;
   }
-  const parts = cell.split(/(\[\d+\])/g);
+  const parts = cell.split(/(\[(?:Web )?\d+\])/g);
   return parts.map((p, idx) => {
+    const wm = p.match(/^\[Web (\d+)\]$/);
+    const ext = wm && webSources.find((w) => w.id === Number(wm[1]));
+    if (wm && ext) {
+      return (
+        <sup key={idx}>
+          <a
+            className="web-citation"
+            href={ext.url}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={ext.title}
+          >
+            [Web {wm[1]}]
+          </a>
+        </sup>
+      );
+    }
     const m = p.match(/^\[(\d+)\]$/);
     const s = m && sources[Number(m[1]) - 1];
     if (m && s) {
@@ -70,16 +90,22 @@ function renderCellWithCitations(
 export function RichTable({
   table,
   sources,
+  webSources = [],
   onSource,
 }: {
   table: RichTableData;
   sources: Source[];
+  webSources?: WebSource[];
   onSource: (s: Source) => void;
 }) {
   const [filter, setFilter] = useState("");
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"ready" | "copied" | "failed">("ready");
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -117,9 +143,14 @@ export function RichTable({
     const sep = "| " + table.columns.map(() => "---").join(" | ") + " |";
     const body = filtered.map((r) => "| " + r.join(" | ") + " |").join("\n");
     const md = "| " + table.columns.join(" | ") + " |\n" + sep + "\n" + body;
-    await navigator.clipboard.writeText(md);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyState("ready"), 1800);
   }
 
   return (
@@ -135,8 +166,8 @@ export function RichTable({
         <div className="data-card-actions">
           <span className="count-pill">{filtered.length} righe</span>
           <button type="button" className="mini-btn" onClick={() => void copyMd()}>
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            {copied ? "Copiata" : "Copia"}
+            {copyState === "copied" ? <Check size={13} /> : <Copy size={13} />}
+            {copyState === "copied" ? "Copiata" : copyState === "failed" ? "Copia non riuscita" : "Copia"}
           </button>
           <button type="button" className="mini-btn" onClick={exportCsv}>
             <Download size={13} />
@@ -190,7 +221,7 @@ export function RichTable({
               <tr key={rIdx}>
                 {table.columns.map((_, cIdx) => (
                   <td key={cIdx}>
-                    {renderCellWithCitations(row[cIdx] ?? "", sources, onSource)}
+                    {renderCellWithCitations(row[cIdx] ?? "", sources, webSources, onSource)}
                   </td>
                 ))}
               </tr>
@@ -228,14 +259,27 @@ function ActionMenu({
   const [open, setOpen] = useState(false);
   const [up, setUp] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const focusOnOpen = useRef(false);
 
   useEffect(() => {
     if (!open) return;
+    if (focusOnOpen.current) {
+      focusOnOpen.current = false;
+      requestAnimationFrame(() => {
+        listRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+      });
+    }
     function onPointerDown(event: PointerEvent) {
       if (!box.current?.contains(event.target as Node)) setOpen(false);
     }
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     }
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -249,9 +293,38 @@ function ActionMenu({
     if (disabled) setOpen(false);
   }, [disabled]);
 
+  function openMenu(anchor: HTMLButtonElement, fromKeyboard: boolean) {
+    const rect = anchor.getBoundingClientRect();
+    setUp(window.innerHeight - rect.bottom < 230 && rect.top > 230);
+    focusOnOpen.current = fromKeyboard;
+    setOpen((current) => !current);
+  }
+
+  function handleListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(
+      listRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(idx + 1) % items.length].focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(idx <= 0 ? items.length : idx) - 1].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    }
+  }
+
   return (
     <div className="action-menu" ref={box} onClick={() => setOpen(false)}>
       <button
+        ref={triggerRef}
         type="button"
         className="mini-btn"
         aria-haspopup="menu"
@@ -259,10 +332,13 @@ function ActionMenu({
         disabled={disabled}
         onClick={(event) => {
           event.stopPropagation();
-          // Apre verso l'alto se in basso non c'e' spazio (card a fondo chat).
-          const rect = event.currentTarget.getBoundingClientRect();
-          setUp(window.innerHeight - rect.bottom < 230 && rect.top > 230);
-          setOpen((current) => !current);
+          openMenu(event.currentTarget, event.detail === 0);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" && !open) {
+            event.preventDefault();
+            openMenu(event.currentTarget, true);
+          }
         }}
       >
         <Download size={13} />
@@ -270,7 +346,13 @@ function ActionMenu({
         <ChevronDown size={12} />
       </button>
       {open && (
-        <div className="action-menu-list" role="menu" data-up={up ? "true" : undefined}>
+        <div
+          ref={listRef}
+          className="action-menu-list"
+          role="menu"
+          data-up={up ? "true" : undefined}
+          onKeyDown={handleListKeyDown}
+        >
           {children}
         </div>
       )}
@@ -318,10 +400,8 @@ export function ChartCard({ chart }: { chart: ChartData }) {
   const bottomVal = Math.min(0, ...chart.data.map((d) => d.value));
   const span = Math.max(1e-9, topVal - bottomVal);
   const hasNegative = bottomVal < 0;
-  const totalVal = Math.max(
-    1,
-    chart.data.reduce((acc, d) => acc + Math.max(0, d.value), 0),
-  );
+  const rawTotal = chart.data.reduce((acc, d) => acc + Math.max(0, d.value), 0);
+  const totalVal = rawTotal > 0 ? rawTotal : 1;
 
   function downloadSvg() {
     const original = svgRef.current;
@@ -333,6 +413,16 @@ export function ChartCard({ chart }: { chart: ChartData }) {
       const style = getComputedStyle(node);
       const properties = node.tagName === "text" ? ["fill", "font-family", "font-size", "font-weight"] : ["fill", "stroke"];
       properties.forEach((property) => exportNodes[index].setAttribute(property, style.getPropertyValue(property)));
+    });
+    if (chart.type === "donut") {
+      const totalNode = exported.querySelector(".svg-total");
+      const subNode = exported.querySelector(".svg-sub");
+      if (totalNode) totalNode.textContent = rawTotal.toLocaleString("it-IT");
+      if (subNode) subNode.textContent = chart.unit || "Totale";
+      exported.querySelectorAll("circle").forEach((c) => c.setAttribute("stroke-width", "26"));
+    }
+    exported.querySelectorAll("rect, g").forEach((el) => {
+      if (el.getAttribute("opacity")) el.setAttribute("opacity", "1");
     });
     const { width, height } = original.viewBox.baseVal;
     exported.setAttribute("width", String(width));
@@ -420,7 +510,7 @@ export function ChartCard({ chart }: { chart: ChartData }) {
             <text x="110" y="106" textAnchor="middle" className="svg-total">
               {active !== null
                 ? chart.data[active].value.toLocaleString("it-IT")
-                : totalVal.toLocaleString("it-IT")}
+                : rawTotal.toLocaleString("it-IT")}
             </text>
             <text x="110" y="124" textAnchor="middle" className="svg-sub">
               {active !== null ? chart.data[active].label.slice(0, 18) : chart.unit || "Totale"}
@@ -436,16 +526,24 @@ export function ChartCard({ chart }: { chart: ChartData }) {
               <li
                 key={i}
                 className={active === i ? "on" : ""}
-                onMouseEnter={() => setActive(i)}
-                onMouseLeave={() => setActive(null)}
-                onClick={() => setActive((current) => (current === i ? null : i))}
               >
-                <i style={{ background: PALETTE[i % PALETTE.length] }} />
-                <span>{d.label}</span>
-                <strong>
-                  {d.value.toLocaleString("it-IT")}
-                  {chart.unit ? ` ${chart.unit}` : ""}
-                </strong>
+                <button
+                  type="button"
+                  className="chart-legend-btn"
+                  aria-pressed={active === i}
+                  onMouseEnter={() => setActive(i)}
+                  onMouseLeave={() => setActive(null)}
+                  onFocus={() => setActive(i)}
+                  onBlur={() => setActive(null)}
+                  onClick={() => setActive((current) => (current === i ? null : i))}
+                >
+                  <i style={{ background: PALETTE[i % PALETTE.length] }} />
+                  <span>{d.label}</span>
+                  <strong>
+                    {d.value.toLocaleString("it-IT")}
+                    {chart.unit ? ` ${chart.unit}` : ""}
+                  </strong>
+                </button>
               </li>
             ))}
           </ul>
@@ -453,13 +551,13 @@ export function ChartCard({ chart }: { chart: ChartData }) {
       ) : chart.type === "horizontal_bar" ? (
         <svg
           ref={svgRef}
-          viewBox={`0 0 560 ${Math.max(120, chart.data.length * 46 + 24)}`}
+          viewBox={`0 0 600 ${Math.max(120, chart.data.length * 46 + 24)}`}
           className="chart-svg"
           {...svgProps}
         >
           {chartLabels}
           {(() => {
-            const zeroX = 195 + ((0 - bottomVal) / span) * 290;
+            const zeroX = 185 + ((0 - bottomVal) / span) * 265;
             return (
               <>
                 {hasNegative && (
@@ -473,14 +571,14 @@ export function ChartCard({ chart }: { chart: ChartData }) {
                 )}
                 {chart.data.map((d, i) => {
                   const y = 18 + i * 44;
-                  const length = Math.max(2, (Math.abs(d.value) / span) * 290);
+                  const length = Math.max(2, (Math.abs(d.value) / span) * 265);
                   const barX = d.value < 0 ? zeroX - length : zeroX;
                   return (
                     <g key={i} {...pointProps(i, d)}>
                       <text x="6" y={y + 18} className="svg-label">
-                        {d.label.length > 26 ? d.label.slice(0, 25) + "…" : d.label}
+                        {d.label.length > 24 ? d.label.slice(0, 23) + "…" : d.label}
                       </text>
-                      <rect x="195" y={y + 4} width="290" height="20" rx="4" fill="var(--rail)" />
+                      <rect x="185" y={y + 4} width="265" height="20" rx="4" fill="var(--rail)" />
                       <rect
                         x={barX}
                         y={y + 4}
@@ -490,7 +588,7 @@ export function ChartCard({ chart }: { chart: ChartData }) {
                         fill={PALETTE[i % PALETTE.length]}
                         opacity={active === null || active === i ? 1 : 0.55}
                       />
-                      <text x="492" y={y + 19} className="svg-val">
+                      <text x="458" y={y + 19} className="svg-val">
                         {d.value.toLocaleString("it-IT")}
                         {chart.unit ? ` ${chart.unit}` : ""}
                       </text>
@@ -512,9 +610,9 @@ export function ChartCard({ chart }: { chart: ChartData }) {
           <line x1="46" y1="20" x2="46" y2="174" stroke="var(--line-strong)" />
           <line
             x1="46"
-            y1={174 - ((0 - bottomVal) / span) * 128}
+            y1={164 - ((0 - bottomVal) / span) * 128}
             x2="532"
-            y2={174 - ((0 - bottomVal) / span) * 128}
+            y2={164 - ((0 - bottomVal) / span) * 128}
             stroke="var(--line-strong)"
           />
           {(() => {
@@ -560,19 +658,19 @@ export function ChartCard({ chart }: { chart: ChartData }) {
       ) : (
         <svg
           ref={svgRef}
-          viewBox="0 0 560 230"
+          viewBox="0 0 560 242"
           className="chart-svg"
           {...svgProps}
         >
           {chartLabels}
           {[0.25, 0.5, 0.75, 1].map((f) => {
-            const y = 172 - f * 136;
+            const y = 172 - f * 128;
             return (
               <line key={f} x1="42" y1={y} x2="540" y2={y} stroke="var(--line)" />
             );
           })}
           {(() => {
-            const zeroY = 172 - ((0 - bottomVal) / span) * 136;
+            const zeroY = 172 - ((0 - bottomVal) / span) * 128;
             return (
               <>
                 <line x1="42" y1={zeroY} x2="540" y2={zeroY} stroke="var(--line-strong)" />
@@ -580,7 +678,7 @@ export function ChartCard({ chart }: { chart: ChartData }) {
                   const slot = 480 / Math.max(1, chart.data.length);
                   const barW = Math.min(68, slot * 0.56);
                   const x = 52 + i * slot + (slot - barW) / 2;
-                  const h = Math.max(2, (Math.abs(d.value) / span) * 136);
+                  const h = Math.max(2, (Math.abs(d.value) / span) * 128);
                   const y = d.value < 0 ? zeroY : zeroY - h;
                   return (
                     <g key={i} {...pointProps(i, d)}>
@@ -602,7 +700,7 @@ export function ChartCard({ chart }: { chart: ChartData }) {
                         {d.value.toLocaleString("it-IT")}
                         {chart.unit ? ` ${chart.unit}` : ""}
                       </text>
-                      <text x={x + barW / 2} y="192" textAnchor="middle" className="svg-label">
+                      <text x={x + barW / 2} y="216" textAnchor="middle" className="svg-label">
                         {d.label.length > 18 ? d.label.slice(0, 17) + "…" : d.label}
                       </text>
                     </g>
@@ -653,43 +751,46 @@ export function ChartCard({ chart }: { chart: ChartData }) {
   );
 }
 
-export function CompiledDocumentCard({
-  doc,
-  onOpen,
-  onRefine,
-  compact = false,
-}: {
-  doc: CompiledDocument;
-  onOpen?: () => void;
-  onRefine?: () => void;
-  compact?: boolean;
-}) {
-  const [copied, setCopied] = useState(false);
-  const [exporting, setExporting] = useState<null | "docx" | "pdf" | "original-pdf">(null);
-  const [exportErr, setExportErr] = useState("");
-  const [exportInfo, setExportInfo] = useState("");
+export type ExportableDraft = Pick<
+  CompiledDocument,
+  "title" | "content" | "templateId" | "sourcePdfExampleId" | "sourcePdfName" | "compiledFields"
+>;
 
-  async function copyText() {
-    await navigator.clipboard.writeText(doc.content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
-  }
+async function responseErrorMessage(res: Response, fallback: string): Promise<string> {
+  const data = await res.json().catch(() => null);
+  if (data && typeof data.detail === "string") return data.detail;
+  return fallback;
+}
+
+export function DraftExportMenu({
+  doc,
+  disabled = false,
+  onInfo,
+  onError,
+}: {
+  doc: ExportableDraft;
+  disabled?: boolean;
+  onInfo?: (msg: string) => void;
+  onError?: (msg: string) => void;
+}) {
+  const [exporting, setExporting] = useState<null | "docx" | "pdf" | "original-pdf">(null);
+  const canFillOriginalPdf = Boolean(doc.templateId && doc.sourcePdfExampleId);
 
   async function exportDocx() {
     setExporting("docx");
-    setExportErr("");
-    setExportInfo("");
+    onError?.("");
+    onInfo?.("");
     try {
       const res = await fetch("/api/export/docx", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: doc.title, content: doc.content }),
       });
-      if (!res.ok) throw new Error("Esportazione DOCX non riuscita.");
+      if (!res.ok) throw new Error(await responseErrorMessage(res, "Esportazione DOCX non riuscita."));
       const blob = await res.blob();
       downloadBlob(blob, `${doc.title || "documento"}.docx`);
     } catch (e) {
-      setExportErr(e instanceof Error ? e.message : "Errore esportazione.");
+      onError?.(e instanceof Error ? e.message : "Errore esportazione.");
     } finally {
       setExporting(null);
     }
@@ -697,19 +798,19 @@ export function CompiledDocumentCard({
 
   async function exportPdf() {
     setExporting("pdf");
-    setExportErr("");
-    setExportInfo("");
+    onError?.("");
+    onInfo?.("");
     try {
       const res = await fetch("/api/export/pdf", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: doc.title, content: doc.content }),
       });
-      if (!res.ok) throw new Error("Esportazione PDF non riuscita.");
+      if (!res.ok) throw new Error(await responseErrorMessage(res, "Esportazione PDF non riuscita."));
       const blob = await res.blob();
       downloadBlob(blob, `${doc.title || "documento"}.pdf`);
     } catch (e) {
-      setExportErr(e instanceof Error ? e.message : "Errore esportazione PDF.");
+      onError?.(e instanceof Error ? e.message : "Errore esportazione PDF.");
     } finally {
       setExporting(null);
     }
@@ -718,8 +819,8 @@ export function CompiledDocumentCard({
   async function exportOriginalPdf() {
     if (!doc.templateId) return;
     setExporting("original-pdf");
-    setExportErr("");
-    setExportInfo("");
+    onError?.("");
+    onInfo?.("");
     try {
       const res = await fetch("/api/export/fill-template-pdf", {
         method: "POST",
@@ -733,31 +834,119 @@ export function CompiledDocumentCard({
         }),
       });
       if (!res.ok) {
-        const msg = await res.json().catch(() => null);
-        throw new Error(
-          msg && typeof msg.detail === "string"
-            ? msg.detail
-            : "Compilazione del PDF originale non riuscita.",
-        );
+        throw new Error(await responseErrorMessage(res, "Compilazione del PDF originale non riuscita."));
       }
       const filledCount = Number(res.headers.get("X-Filled-Count") || "0");
       const blob = await res.blob();
       downloadBlob(blob, `${doc.title || "documento"}_compilato.pdf`);
-      setExportInfo(
+      onInfo?.(
         filledCount > 0
           ? `PDF originale compilato (${filledCount} campi inseriti).`
           : "PDF originale esportato.",
       );
     } catch (e) {
-      setExportErr(e instanceof Error ? e.message : "Errore compilazione PDF originale.");
+      onError?.(e instanceof Error ? e.message : "Errore compilazione PDF originale.");
     } finally {
       setExporting(null);
     }
   }
 
+  return (
+    <ActionMenu
+      label={exporting ? "Esportazione…" : "Esporta"}
+      disabled={disabled || exporting !== null || !doc.content.trim()}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="action-menu-item"
+        onClick={() =>
+          downloadText(doc.content, `${doc.title || "documento"}.md`, "text/markdown;charset=utf-8")
+        }
+      >
+        <FileText size={14} />
+        Markdown (.md)
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="action-menu-item"
+        onClick={() => void exportDocx()}
+      >
+        <Download size={14} />
+        Word (.docx)
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="action-menu-item"
+        onClick={() => void exportPdf()}
+      >
+        <Download size={14} />
+        PDF
+      </button>
+      {canFillOriginalPdf && (
+        <button
+          type="button"
+          role="menuitem"
+          className="action-menu-item"
+          title={`Compila i dati sul modulo PDF originale (${doc.sourcePdfName || "PDF"})`}
+          onClick={() => void exportOriginalPdf()}
+        >
+          <FileCheck2 size={14} />
+          PDF originale compilato
+        </button>
+      )}
+    </ActionMenu>
+  );
+}
+
+export function CompiledDocumentCard({
+  doc,
+  liveDraft,
+  onOpen,
+  onRefine,
+  compact = false,
+}: {
+  doc: CompiledDocument;
+  liveDraft?: DraftValue;
+  onOpen?: () => void;
+  onRefine?: () => void;
+  compact?: boolean;
+}) {
+  const [copyState, setCopyState] = useState<"ready" | "copied" | "failed">("ready");
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  const [exportErr, setExportErr] = useState("");
+  const [exportInfo, setExportInfo] = useState("");
+
+  const liveEdited = Boolean(
+    liveDraft && (liveDraft.title.trim() !== doc.title || liveDraft.content !== doc.content),
+  );
+  const activeDoc: ExportableDraft = liveEdited && liveDraft
+    ? {
+        ...doc,
+        title: liveDraft.title.trim() || doc.title,
+        content: liveDraft.content,
+        compiledFields: [],
+      }
+    : doc;
+
+  async function copyText() {
+    try {
+      await navigator.clipboard.writeText(activeDoc.content);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyState("ready"), 1800);
+  }
+
   const compiledCount = doc.compiledFields?.length || 0;
   const missingCount = doc.missingFields?.length || 0;
-  const canFillOriginalPdf = Boolean(doc.templateId && doc.sourcePdfExampleId);
 
   return (
     <section className={`doc-card${compact ? " doc-card-docked" : ""}`}>
@@ -768,9 +957,11 @@ export function CompiledDocumentCard({
             <strong>{onOpen ? <button type="button" className="document-card-link" onClick={onOpen} aria-label={`Apri bozza ${doc.title}`}>{doc.title}</button> : doc.title}</strong>
             <small>
               {doc.templateName ? `${doc.templateName} · ` : ""}
-              {doc.editedAt
-                ? "Modificata a mano"
-                : compiledCount ? `${compiledCount} campi compilati` : "Bozza"}
+              {liveEdited
+                ? "Modifiche nell'editor"
+                : doc.editedAt
+                  ? "Modificata a mano"
+                  : compiledCount ? `${compiledCount} campi compilati` : "Bozza"}
               {missingCount > 0 && ` · ${missingCount} da completare`}
             </small>
             {doc.archived && <small className="archive-receipt" title={doc.archived.path}>
@@ -780,55 +971,14 @@ export function CompiledDocumentCard({
         </div>
         <div className="data-card-actions">
           <button type="button" className="mini-btn" onClick={() => void copyText()}>
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            {copied ? "Copiato" : "Copia"}
+            {copyState === "copied" ? <Check size={13} /> : <Copy size={13} />}
+            {copyState === "copied" ? "Copiato" : copyState === "failed" ? "Copia non riuscita" : "Copia"}
           </button>
-          <ActionMenu
-            label={exporting ? "Esportazione…" : "Esporta"}
-            disabled={exporting !== null}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="action-menu-item"
-              onClick={() =>
-                downloadText(doc.content, `${doc.title || "documento"}.md`, "text/markdown;charset=utf-8")
-              }
-            >
-              <FileText size={14} />
-              Markdown (.md)
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="action-menu-item"
-              onClick={() => void exportDocx()}
-            >
-              <Download size={14} />
-              Word (.docx)
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="action-menu-item"
-              onClick={() => void exportPdf()}
-            >
-              <Download size={14} />
-              PDF
-            </button>
-            {canFillOriginalPdf && (
-              <button
-                type="button"
-                role="menuitem"
-                className="action-menu-item"
-                title={`Compila i dati sul modulo PDF originale (${doc.sourcePdfName || "PDF"})`}
-                onClick={() => void exportOriginalPdf()}
-              >
-                <FileCheck2 size={14} />
-                PDF originale compilato
-              </button>
-            )}
-          </ActionMenu>
+          <DraftExportMenu
+            doc={activeDoc}
+            onInfo={setExportInfo}
+            onError={setExportErr}
+          />
           {onRefine && (
             <button type="button" className="mini-btn" onClick={onRefine}>
               <MessageSquarePlus size={13} />

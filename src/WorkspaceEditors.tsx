@@ -33,8 +33,8 @@ export function InlineTitleInput({
       await save(normalized);
       cancel();
     } catch (e) {
+      done.current = false;
       onError?.(err(e));
-      cancel();
     } finally {
       setBusy(false);
     }

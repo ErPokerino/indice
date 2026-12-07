@@ -493,19 +493,37 @@ def extract(raw, ext):
         for label, text in extract_eml_entries(raw):
             parts.extend(blocks(label, text))
     elif ext == ".xlsx":
-        book = load_workbook(stream, read_only=True, data_only=False)
+        max_rows_per_sheet = 1000
+        max_cells = 10000
+        book_val = load_workbook(stream, read_only=True, data_only=True)
+        book_raw = load_workbook(io.BytesIO(raw), read_only=True, data_only=False)
+        emitted_cells = 0
         try:
-            for sheet in book:
-                for row in sheet.iter_rows():
-                    for cell in row:
-                        if cell.value is not None:
-                            parts.extend(
-                                blocks(
-                                    f"{sheet.title}!{cell.coordinate}", str(cell.value)
+            for sheet_val in book_val:
+                sheet_raw = book_raw[sheet_val.title] if sheet_val.title in book_raw.sheetnames else None
+                for r_idx, row_val in enumerate(sheet_val.iter_rows(values_only=True), 1):
+                    if r_idx > max_rows_per_sheet or emitted_cells >= max_cells:
+                        break
+                    row_raw = None
+                    for c_idx, val in enumerate(row_val, 1):
+                        if emitted_cells >= max_cells:
+                            break
+                        cell_val = val
+                        if cell_val is None and sheet_raw is not None:
+                            if row_raw is None:
+                                row_raw = next(
+                                    sheet_raw.iter_rows(min_row=r_idx, max_row=r_idx, values_only=True),
+                                    (),
                                 )
-                            )
+                            if c_idx - 1 < len(row_raw):
+                                cell_val = row_raw[c_idx - 1]
+                        if cell_val is not None:
+                            coord = f"{get_column_letter(c_idx)}{r_idx}"
+                            parts.extend(blocks(f"{sheet_val.title}!{coord}", str(cell_val)))
+                            emitted_cells += 1
         finally:
-            book.close()
+            book_val.close()
+            book_raw.close()
     else:
         try:
             content = raw.decode("utf-8-sig")
@@ -701,7 +719,7 @@ def sync_folder(con, folder_row) -> tuple[dict, list[str]]:
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     con.execute(
-        "UPDATE matter_folders SET last_sync=?, file_count=? WHERE id=?",
+        "UPDATE matter_folders SET last_sync=?, file_count=?, index_status='idle' WHERE id=?",
         (now, supported_count, folder_row["id"]),
     )
     return {
@@ -861,15 +879,44 @@ def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
     normal_style.font.name = "Calibri"
     normal_style.font.size = Pt(11)
 
-    if title.strip():
-        doc.add_heading(title.strip(), level=0)
-
     lines = markdown_text.replace("\r\n", "\n").split("\n")
+    clean_title = " ".join((title or "").split()).strip()
+    if clean_title:
+        first_line = next((ln.strip() for ln in lines if ln.strip()), "")
+        m_h1 = re.match(r"^#\s+(.+)$", first_line)
+        if not (m_h1 and " ".join(m_h1.group(1).split()).casefold() == clean_title.casefold()):
+            doc.add_heading(clean_title, level=0)
+
     i = 0
     while i < len(lines):
         line = lines[i].rstrip()
         stripped = line.strip()
         if not stripped:
+            i += 1
+            continue
+        fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence:
+            marker = fence.group(1)[0]
+            min_len = len(fence.group(1))
+            i += 1
+            code_lines: list[str] = []
+            while i < len(lines):
+                cand = lines[i].rstrip()
+                if re.match(rf"^\s*{re.escape(marker)}{{{min_len},}}\s*$", cand):
+                    i += 1
+                    break
+                code_lines.append(cand)
+                i += 1
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Pt(14)
+            run = p.add_run("\n".join(code_lines))
+            run.font.name = "Consolas"
+            run.font.size = Pt(9.5)
+            continue
+        if re.fullmatch(r"(?:-{3,}|\*{3,}|_{3,})", stripped):
+            p = doc.add_paragraph("─" * 24)
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(4)
             i += 1
             continue
         if stripped.startswith("|") and i + 1 < len(lines) and "|" in lines[i + 1]:
@@ -894,9 +941,15 @@ def export_markdown_to_docx(title: str, markdown_text: str) -> bytes:
                         _add_formatted_runs(p, val, bold=r_idx == 0)
             continue
         heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        task_item = re.match(r"^[-*]\s+\[([ xX])\]\s+(.*)$", stripped)
         if heading:
             p = doc.add_heading(level=len(heading[1]))
             _add_formatted_runs(p, heading[2])
+        elif task_item:
+            mark = "☑ " if task_item.group(1).lower() == "x" else "☐ "
+            p = doc.add_paragraph(style="List Bullet")
+            p.add_run(mark)
+            _add_formatted_runs(p, task_item.group(2).strip())
         elif stripped.startswith(("- ", "* ")):
             p = doc.add_paragraph(style="List Bullet")
             _add_formatted_runs(p, stripped[2:].strip())

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import queue
@@ -57,7 +58,10 @@ from .store import (
 async def lifespan(app):
     initialize()
     retrieval.schedule_pending_folders()
-    yield
+    try:
+        yield
+    finally:
+        retrieval.stop_all_indexing()
 
 
 app = FastAPI(title="Indice", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -92,6 +96,7 @@ class Prefs(BaseModel):
 class EditSession(Prefs):
     selected: list[int]
     revision: int
+    disabled_tools: list[Literal["web", "retrieval"]] | None = None
 
 
 class EditTitle(Name):
@@ -152,6 +157,7 @@ class Draft(BaseModel):
 class Send(Draft):
     nonce: str = Field(min_length=8, max_length=120)
     revision: int
+    reviewed_web_query: str | None = Field(default=None, min_length=1, max_length=300, pattern=r"\S")
 
 
 class FolderCreate(BaseModel):
@@ -251,6 +257,7 @@ def _serialize_template(con, r: dict) -> dict:
 
 def _serialize_folder(r: dict) -> dict:
     p = Path(r["path"])
+    progress = retrieval.index_progress(r["id"])
     return {
         "id": r["id"],
         "matter": r["matter"],
@@ -266,6 +273,10 @@ def _serialize_folder(r: dict) -> dict:
         "indexedPages": int(r.get("indexed_pages") or 0),
         "indexError": r.get("index_error") or "",
         "note": r.get("note") or "",
+        # Avanzamento vivo: presente solo mentre il worker sta esaminando i file.
+        "indexProgress": (
+            {"done": progress[0], "total": progress[1]} if progress else None
+        ),
     }
 
 
@@ -466,6 +477,7 @@ def session_data(con, sid):
     if not s.pop("title_custom"):
         s["title"] = conversation_title(s["title"])
     s["selected"] = json.loads(s["selected"])
+    s["disabledTools"] = json.loads(s.pop("disabled_tools"))
     s["turns"] = [
         dict(id=r["id"], question=r["request"], **json.loads(r["result"]))
         for r in con.execute("SELECT * FROM turns WHERE session=? ORDER BY id", (sid,))
@@ -491,6 +503,8 @@ def session_data(con, sid):
             pdf_examples_by_tpl.setdefault(ex["template_id"], ex)
     for turn in s["turns"]:
         doc_obj = turn.get("document")
+        if isinstance(doc_obj, dict) and doc_obj.get("editedAt"):
+            doc_obj["compiledFields"] = []
         tpl_obj = turn.get("template")
         if isinstance(doc_obj, dict) and isinstance(tpl_obj, dict):
             tid = tpl_obj.get("id")
@@ -509,7 +523,7 @@ def session_data(con, sid):
     visible_ids = selected_set | cited_ids
     all_docs = rows(
         con,
-        """SELECT d.id, d.name, d.mime, d.pages,
+        """SELECT d.id, d.name, d.mime, d.pages, d.file,
                   d.folder_id AS folderId, d.rel_path AS relPath,
                   COALESCE(d.note, '') AS note,
                   f.label AS folderLabel,
@@ -519,6 +533,13 @@ def session_data(con, sid):
            WHERE d.matter=? ORDER BY d.id""",
         (s["matter"],),
     )
+    copies = {doc.pop("file"): doc["id"] for doc in all_docs}
+    for turn in s["turns"]:
+        for source in turn.get("sources") or []:
+            if source.get("retrievalDocId") and source.get("digest"):
+                copy_id = copies.get(source["digest"] + Path(source["name"]).suffix.lower())
+                if copy_id is not None:
+                    source["copyDocId"] = copy_id
     s["docs"] = [d for d in all_docs if d["id"] in visible_ids]
     # Caricati nella pratica ma non nel contesto: restano raggiungibili dall'interfaccia.
     s["detachedDocs"] = [
@@ -530,7 +551,7 @@ def session_data(con, sid):
             "note": d["note"],
         }
         for d in all_docs
-        if d["folderId"] is None and d["id"] not in visible_ids
+        if d["folderId"] is None and d["id"] not in selected_set
     ]
     for d in s["docs"]:
         d["folderEnabled"] = bool(d["folderEnabled"])
@@ -608,9 +629,12 @@ def edit_session(sid: int, form: EditSession):
         }
         if set(form.selected) - valid:
             raise HTTPException(422, "Documento esterno alla pratica.")
+        disabled_tools = s["disabled_tools"]
+        if form.disabled_tools is not None:
+            disabled_tools = dump(sorted(set(form.disabled_tools)))
         con.execute(
-            "UPDATE sessions SET model=?,level=?,selected=?,revision=revision+1 WHERE id=?",
-            (form.model, form.level, dump(list(dict.fromkeys(form.selected))), sid),
+            "UPDATE sessions SET model=?,level=?,selected=?,disabled_tools=?,revision=revision+1 WHERE id=?",
+            (form.model, form.level, dump(list(dict.fromkeys(form.selected))), disabled_tools, sid),
         )
         return session_data(con, sid)
 
@@ -632,6 +656,7 @@ def edit_conversation_title(sid: int, form: EditTitle):
 
 @app.patch("/api/sessions/{sid}/turns/{turn_id}/document")
 def edit_turn_document(sid: int, turn_id: int, form: EditDocument):
+    archived_folder_id: int | None = None
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         session = must(con, "sessions", sid)
@@ -648,6 +673,7 @@ def edit_turn_document(sid: int, turn_id: int, form: EditDocument):
             raise HTTPException(409, "La conversazione è cambiata. Riapri l’editor.")
         if document.get("title") != " ".join(form.title.split()) or document.get("content") != form.content:
             document["editedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            document["compiledFields"] = []
         document.update(
             title=" ".join(form.title.split()),
             content=form.content,
@@ -659,6 +685,7 @@ def edit_turn_document(sid: int, turn_id: int, form: EditDocument):
         )
         with archive_copy(con, session["matter"], form.archive, document) as archived:
             if archived:
+                archived_folder_id = archived["folderId"]
                 document["archived"] = archived
                 con.execute("UPDATE sessions SET revision=revision+1 WHERE matter=?", (session["matter"],))
             else:
@@ -666,7 +693,10 @@ def edit_turn_document(sid: int, turn_id: int, form: EditDocument):
             con.execute("UPDATE turns SET result=? WHERE id=?", (dump(result), turn_id))
             response = session_data(con, sid)
             con.commit()
-        return response
+    if archived_folder_id:
+        orchestrator.interpret.cache_clear()
+        retrieval.schedule_folder_index(archived_folder_id)
+    return response
 
 
 @app.post("/api/sessions/{sid}/upload")
@@ -744,11 +774,38 @@ def passages(i: int):
         ]
 
 
+def _cited_file_bytes(path: Path, digest: str) -> bytes | None:
+    try:
+        raw = retrieval.read_index_file(path)
+    except (OSError, ValueError):
+        return None
+    return raw if hashlib.sha256(raw).hexdigest() == digest else None
+
+
+@app.get("/api/retrieval-docs/{rid}/version")
+def retrieval_version(rid: int, digest: str, response: Response):
+    with db() as con:
+        r = must(con, "retrieval_docs", rid)
+    path = Path(r["abs_path"])
+    response.headers["Cache-Control"] = "no-store"
+    matches = _cited_file_bytes(path, digest) is not None
+    return {"matches": matches, "indexed": r["digest"] == digest, "available": path.is_file()}
+
+
 @app.get("/api/retrieval-docs/{rid}/original")
-def retrieval_original(rid: int):
+def retrieval_original(rid: int, digest: str | None = None):
     with db() as con:
         r = must(con, "retrieval_docs", rid)
     target = Path(r["abs_path"])
+    if digest is not None:
+        raw = _cited_file_bytes(target, digest)
+        if raw is None:
+            raise HTTPException(409, "Il file sul disco è cambiato o non è disponibile.")
+        return Response(content=raw, media_type=r["mime"], headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(r['name'])}",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        })
     if not target.is_file():
         raise HTTPException(404, "File originale non più disponibile su disco.")
     return FileResponse(
@@ -761,9 +818,12 @@ def retrieval_original(rid: int):
 
 
 @app.get("/api/retrieval-docs/{rid}/passages")
-def retrieval_passages(rid: int):
+def retrieval_passages(rid: int, digest: str | None = None):
     with db() as con:
+        con.execute("BEGIN")
         r = must(con, "retrieval_docs", rid)
+        if digest is not None and r["digest"] != digest:
+            raise HTTPException(409, "L’indice contiene una versione diversa da quella citata.")
         return [
             {
                 "id": retrieval.RETRIEVAL_CHUNK_OFFSET + p["id"],
@@ -834,6 +894,7 @@ def add_folder(m: int, form: FolderCreate):
 @app.put("/api/matters/{m}/folders/{fid}")
 def update_folder(m: int, fid: int, form: FolderUpdate):
     resync_recursive = False
+    needs_reindex = False
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         must(con, "matters", m)
@@ -848,7 +909,22 @@ def update_folder(m: int, fid: int, form: FolderUpdate):
             "UPDATE matter_folders SET label=?, recursive=?, enabled=?, note=? WHERE id=?",
             (label, recursive, enabled, note, fid),
         )
+        if enabled == 0 and folder["enabled"] == 1:
+            # Mettere in pausa ferma anche l'indicizzazione in corso. Quella interrotta
+            # a meta' torna "da fare", così riparte quando la cartella viene riattivata.
+            retrieval.stop_folder_index(fid, wait_seconds=0)
+            con.execute(
+                "UPDATE matter_folders SET index_status='idle' WHERE id=? AND index_status='indexing'",
+                (fid,),
+            )
         resync_recursive = recursive != folder["recursive"]
+        reenabled_pending = (
+            enabled == 1
+            and folder["enabled"] == 0
+            and Path(folder["path"]).is_dir()
+            and (folder.get("index_status") in (None, "", "idle", "error"))
+        )
+        needs_reindex = resync_recursive or reenabled_pending
         old_files = []
         if resync_recursive and Path(folder["path"]).is_dir():
             _, old_files = sync_folder(con, must(con, "matter_folders", fid))
@@ -857,7 +933,7 @@ def update_folder(m: int, fid: int, form: FolderUpdate):
         updated = _serialize_folder(must(con, "matter_folders", fid))
     prune_cached_files(old_files)
     orchestrator.interpret.cache_clear()
-    if resync_recursive:
+    if needs_reindex:
         retrieval.schedule_folder_index(fid)
     return updated
 
@@ -904,9 +980,9 @@ def remove_folder(m: int, fid: int):
         )
         con.execute("DELETE FROM retrieval_docs WHERE folder_id=?", (fid,))
         con.execute("DELETE FROM matter_folders WHERE id=?", (fid,))
-        if doc_ids:
-            con.execute("UPDATE sessions SET revision=revision+1 WHERE matter=?", (m,))
+        con.execute("UPDATE sessions SET revision=revision+1 WHERE matter=?", (m,))
     prune_cached_files(old_files)
+    orchestrator.interpret.cache_clear()
     return {"deleted": fid, "removedDocs": len(doc_ids)}
 
 
@@ -957,7 +1033,7 @@ def _prepare_send(sid: int, form: Send, progress=None):
         return None, work
 
 
-def _save_turn(sid, form, result):
+def _save_turn(sid, form, result, *, ignore_revision: bool = False):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         if con.execute(
@@ -968,14 +1044,20 @@ def _save_turn(sid, form, result):
         title = session["title"]
         if not session["title_custom"] and conversation_title(title) == "Nuova conversazione":
             title = conversation_title(form.question)
-        updated = con.execute(
-            "UPDATE sessions SET revision=revision+1,title=? WHERE id=? AND revision=?",
-            (title, sid, form.revision),
-        )
-        if not updated.rowcount:
-            raise HTTPException(
-                409, "La sessione è cambiata durante la risposta. Riaprila e riprova."
+        if ignore_revision:
+            con.execute(
+                "UPDATE sessions SET revision=revision+1,title=? WHERE id=?",
+                (title, sid),
             )
+        else:
+            updated = con.execute(
+                "UPDATE sessions SET revision=revision+1,title=? WHERE id=? AND revision=?",
+                (title, sid, form.revision),
+            )
+            if not updated.rowcount:
+                raise HTTPException(
+                    409, "La sessione è cambiata durante la risposta. Riaprila e riprova."
+                )
         con.execute(
             "INSERT INTO turns(session,request,result,nonce) VALUES(?,?,?,?)",
             (sid, form.question.strip(), dump(result), form.nonce),
@@ -990,7 +1072,7 @@ async def voice_live(socket: WebSocket, sid: int):
         result = dict(text=answer.strip(), sources=sources, configVersion=context["version"],
                       trace=["Conversazione audio in tempo reale con Gemini Live."], model=context["model"],
                       level="", mode="voice", template=None, interrupted=interrupted)
-        return _save_turn(sid, form, result)["revision"]
+        return _save_turn(sid, form, result, ignore_revision=True)["revision"]
 
     await live_call(socket, sid, save)
 

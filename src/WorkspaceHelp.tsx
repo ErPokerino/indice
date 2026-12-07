@@ -1,63 +1,8 @@
-import { useId, useState } from "react";
-import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, FilePenLine, FolderSearch, Info, Layers, SlidersHorizontal } from "lucide-react";
+import { useState } from "react";
+import { ArrowLeft, ArrowRight, FilePenLine, FolderSearch, Layers, SlidersHorizontal } from "lucide-react";
 import { Modal } from "./ui";
 
 export const GUIDE_STORAGE_KEY = "indice.guide.v1";
-
-export function InfoTip({ label, text }: { label: string; text: string }) {
-  const id = useId();
-  const [position, setPosition] = useState<{ left: number; top: number; width: number; above: boolean } | null>(null);
-
-  function show(anchor: HTMLButtonElement) {
-    const rect = anchor.getBoundingClientRect();
-    const width = Math.min(270, window.innerWidth - 24);
-    const above = window.innerHeight - rect.bottom < 125;
-    setPosition({
-      left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
-      top: above ? rect.top - 8 : rect.bottom + 8,
-      width,
-      above,
-    });
-  }
-
-  return (
-    <>
-      <button
-        type="button"
-        className="info-tip"
-        aria-label={label}
-        aria-describedby={position ? id : undefined}
-        onMouseEnter={(event) => show(event.currentTarget)}
-        onMouseLeave={(event) => {
-          if (document.activeElement !== event.currentTarget) setPosition(null);
-        }}
-        onFocus={(event) => show(event.currentTarget)}
-        onBlur={() => setPosition(null)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && position) {
-            event.stopPropagation();
-            setPosition(null);
-          }
-        }}
-      >
-        <Info size={15} />
-      </button>
-      {position && createPortal(
-        <div
-          id={id}
-          role="tooltip"
-          className="info-bubble"
-          data-above={position.above}
-          style={{ top: position.top, left: position.left, width: position.width }}
-        >
-          {text}
-        </div>,
-        document.body,
-      )}
-    </>
-  );
-}
 
 const STEPS = [
   {
@@ -68,7 +13,7 @@ const STEPS = [
   {
     icon: FolderSearch,
     title: "Retrieval e Ricerca web",
-    text: "Collega cartelle locali in Retrieval (anche con una nota sul loro contenuto per guidare l’agente) ed esplorane i file direttamente. Sotto la chat attivi o disattivi Web e Retrieval.",
+    text: "Collega e descrivi le cartelle da consultare nell’area Retrieval. Con Web e Cartelle scegli quali strumenti usare nella chat aperta. In Configurazione scegli quelli disponibili per lo studio.",
   },
   {
     icon: FilePenLine,

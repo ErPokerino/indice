@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
@@ -8,7 +8,8 @@ import { Markdown } from "@tiptap/markdown";
 import { TableKit } from "@tiptap/extension-table";
 import { Image } from "@tiptap/extension-image";
 import { TaskItem, TaskList } from "@tiptap/extension-list";
-import { Bold, Code2, FileText, FolderCheck, FolderInput, Heading2, Heading3, Italic, List, ListOrdered, MessageSquarePlus, Quote, Redo2, Strikethrough, Undo2 } from "lucide-react";
+import { Bold, Check, Code2, Copy, FileText, FolderCheck, FolderInput, Heading2, Heading3, Italic, List, ListOrdered, MessageSquarePlus, Quote, Redo2, Strikethrough, Undo2 } from "lucide-react";
+import { DraftExportMenu } from "./DataViews";
 import { formatDraftLayout } from "./DraftLayout";
 import { err, type ArchiveDestination, type CompiledDocument, type Folder } from "./types";
 import { ArchiveDialog } from "./ArchiveDialog";
@@ -115,6 +116,9 @@ export function DocumentWorkspace({ document, initial, change, save, refine, blo
   const [value, setValue] = useState(initial);
   const [mode, setMode] = useState<"visual" | "markdown">("visual");
   const [issue, setIssue] = useState("");
+  const [exportInfo, setExportInfo] = useState("");
+  const [copyState, setCopyState] = useState<"ready" | "copied" | "failed">("ready");
+  const copyTimer = useRef<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const titleId = useId();
@@ -122,9 +126,24 @@ export function DocumentWorkspace({ document, initial, change, save, refine, blo
   const changed = title !== document.title || value.content !== document.content;
   const tooLong = value.content.length > 300000;
 
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
   function update(next: DraftValue) {
     setValue(next);
     change(next);
+  }
+
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(value.content);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyState("ready"), 1800);
   }
 
   async function commit() {
@@ -163,11 +182,28 @@ export function DocumentWorkspace({ document, initial, change, save, refine, blo
       </fieldset>
       <footer className="document-footer">
         <div className="document-status" role={issue || tooLong ? "alert" : "status"}>
-          {issue || (tooLong ? "La bozza supera 300.000 caratteri." : changed ? "Modifiche da salvare" : "Bozza salvata in chat")}
+          {issue || (tooLong ? "La bozza supera 300.000 caratteri." : exportInfo || (changed ? "Modifiche da salvare" : "Bozza salvata in chat"))}
           {document.archived && <span className="archive-receipt" title={document.archived.path}>
             <FolderCheck size={14} /> Ultima copia · {document.archived.folder} / {document.archived.filename}
           </span>}
         </div>
+        <button type="button" className="mini-btn" onClick={() => void copyDraft()} disabled={!value.content.trim()}>
+          {copyState === "copied" ? <Check size={13} /> : <Copy size={13} />}
+          {copyState === "copied" ? "Copiato" : copyState === "failed" ? "Copia non riuscita" : "Copia"}
+        </button>
+        <DraftExportMenu
+          doc={{
+            title: title || document.title,
+            content: value.content,
+            templateId: document.templateId,
+            sourcePdfExampleId: document.sourcePdfExampleId,
+            sourcePdfName: document.sourcePdfName,
+            compiledFields: changed ? [] : document.compiledFields,
+          }}
+          disabled={blocked || saving || tooLong}
+          onInfo={setExportInfo}
+          onError={setIssue}
+        />
         <button type="button" className="mini-btn" onClick={refine} aria-pressed={focused} disabled={blocked || !title || !value.content.trim() || tooLong}>
           <MessageSquarePlus size={15} /> Affina in chat
         </button>

@@ -57,6 +57,9 @@ test("dalla risposta al documento originale, anche su mobile", async ({
     .getByRole("button", { name: "Addendum", exact: true })
     .click();
   await expect(page.getByRole("dialog")).toBeVisible();
+  const excerpt = page.getByRole("region", { name: "Passaggio citato" });
+  await expect(excerpt).toContainText("60 giorni");
+  await expect(excerpt.getByRole("link", { name: "Apri originale" })).toHaveAttribute("href", /\/original#page=1$/);
   await expect(
     page.getByRole("dialog").getByRole("spinbutton", { name: /Vai alla pagina/ }),
   ).toHaveValue("1");
@@ -119,6 +122,22 @@ test("nuova conversazione, contesto senza fascicolo, upload e rimozione dal cont
   await expect(removeNota).toBeVisible();
   await removeNota.click();
   await expect(page.getByRole("button", { name: "Rimuovi dal contesto Nota.txt" })).toHaveCount(0);
+});
+
+test("il compositore conserva un testo distinto per ogni conversazione", async ({ page }) => {
+  await page.goto("/");
+  const original = page.locator(".session-list").getByRole("button", { name: "Revisione del preavviso", exact: true });
+  await original.click();
+  const message = page.getByRole("textbox", { name: "Messaggio", exact: true });
+  await message.fill("Nota da finire nella prima conversazione.");
+  await page.getByRole("button", { name: "Nuova conversazione", exact: true }).first().click();
+  await expect(message).toHaveValue("");
+  await message.fill("Nota per la seconda conversazione.");
+  const second = page.locator(".session-list").getByRole("button", { name: "Nuova conversazione", exact: true }).first();
+  await original.click();
+  await expect(message).toHaveValue("Nota da finire nella prima conversazione.");
+  await second.click();
+  await expect(message).toHaveValue("Nota per la seconda conversazione.");
 });
 
 test("l’upload controlla i file prima di inviarli e la coda resta modificabile", async ({
@@ -509,8 +528,18 @@ test("configurazione semplificata, modelli, tabelle/grafici, area retrieval con 
     await retrievalDialog.getByRole("button", { name: "Azzera" }).click();
     await expect(retrievalDialog.locator(".browser-entry", { hasText: "Sottocartella" })).toBeVisible();
 
-    await retrievalDialog.getByRole("button", { name: /Seleziona questa cartella \(2 file\)/ }).click();
+    // La scelta mostra i file indicizzabili, non il totale dei file presenti
+    await retrievalDialog
+      .getByRole("button", { name: /Scegli questa cartella \(1 file indicizzabile\)/ })
+      .click();
     await retrievalDialog.getByRole("button", { name: "Aggiungi a Retrieval" }).click();
+    // Avviata l'indicizzazione la finestra si chiude da sola
+    await expect(retrievalDialog).toHaveCount(0);
+
+    await page
+      .getByRole("button", { name: "Retrieval", exact: true })
+      .first()
+      .click();
     await expect(retrievalDialog.locator(".folder-card")).toContainText("1 file rilevati");
 
     // Cliccando sul percorso della cartella collegata in Area Retrieval si vede cosa c'è dentro
@@ -525,6 +554,8 @@ test("configurazione semplificata, modelli, tabelle/grafici, area retrieval con 
     // Verifica nella scheda Retrieval dell'inspector, nota cartella, percorso cliccabile e toggle rapido in chat
     await page.getByRole("button", { name: "Fonti" }).click().catch(() => undefined);
     await page.getByRole("button", { name: /^Retrieval \d+$/ }).click();
+    const foldersBox = await page.locator(".inspector-folders").boundingBox();
+    expect(foldersBox?.height ?? 0).toBeGreaterThan(60);
     await expect(page.locator(".mini-folder-card")).toContainText("1 file rilevati");
     await page.locator(".mini-folder-card").getByRole("button", { name: /^Nota per cartella/ }).click();
     await page.locator(".mini-folder-card .source-note-editor textarea").fill("Verbali e sopralluoghi storici");
@@ -685,6 +716,78 @@ test("la ricerca web autonoma dell'orchestratore mostra le fonti cliccabili", as
   const answer = page.locator(".turn").last();
   await expect(answer.getByRole("heading", { name: "Fonti web" })).toBeVisible();
   await expect(answer.locator(".web-citation")).toHaveAttribute("href", "https://example.org/fonte");
+});
+
+test("una query da rivedere si può correggere prima di riprendere la risposta", async ({ page }) => {
+  const question = "Cerca sul web per Cliente Fittizio.";
+  const query = "criteri pubblici per la consegna";
+  const attempts: (string | undefined)[] = [];
+  await page.route("**/api/sessions/*/send-stream", async (route) => {
+    const request = route.request();
+    const payload = request.postDataJSON();
+    expect(payload.question).toBe(question);
+    attempts.push(payload.reviewed_web_query);
+    let event;
+    if (payload.reviewed_web_query) {
+      const session = await (await page.request.get(request.url().replace("/send-stream", ""))).json();
+      session.turns.push({
+        id: 10000, question, text: "Risultato della ricerca confermata.", sources: [],
+        trace: [], mode: "local",
+      });
+      event = { event: "done", value: session };
+    } else {
+      event = { event: "error", value: { code: "review_web_query", suggestion: question } };
+    }
+    await route.fulfill({ contentType: "application/x-ndjson", body: JSON.stringify(event) + "\n" });
+  });
+  await page.goto("/");
+  const message = page.getByRole("textbox", { name: "Messaggio", exact: true });
+  await message.fill(question);
+  await message.press("Enter");
+  const review = page.getByRole("dialog", { name: "Verifica la ricerca web" });
+  const input = review.getByRole("textbox", { name: "Testo da inviare al motore di ricerca" });
+  await expect(input).toHaveValue(question);
+  await review.getByRole("button", { name: "Annulla" }).click();
+  await expect(message).toHaveValue(question);
+  expect(attempts).toEqual([undefined]);
+  await message.press("Enter");
+  await input.fill(query);
+  await review.getByRole("button", { name: "Cerca sul web" }).click();
+  await expect(page.locator(".answer").last()).toContainText("Risultato della ricerca confermata.");
+  await expect(review).toHaveCount(0);
+  await expect.poll(() => attempts).toEqual([undefined, undefined, query]);
+});
+
+test("una citazione da un CSV collegato mostra l’estratto e segnala una sostituzione", async ({ page }) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "indice-csv-"));
+  const csv = path.join(folder, "Importi.csv");
+  fs.writeFileSync(csv, "Voce,Importo\nServizio Quercia,1250\n");
+  const created = await page.request.post("/api/matters", { data: { name: "Verifica archivio Quercia" } });
+  expect(created.ok()).toBeTruthy();
+  const { id, session } = await created.json();
+  try {
+    const linked = await page.request.post(`/api/matters/${id}/folders`, { data: { path: folder } });
+    expect(linked.ok()).toBeTruthy();
+    const data = await (await page.request.get(`/api/sessions/${session}`)).json();
+    const posted = await page.request.post(`/api/sessions/${session}/send`, {
+      data: { question: "Cerca nelle cartelle il Servizio Quercia", revision: data.revision, nonce: "csv-quercia" },
+    });
+    expect(posted.ok()).toBeTruthy();
+    await page.addInitScript((sid) => localStorage.setItem("indice.session", String(sid)), session);
+    await page.goto("/");
+    const citation = page.locator(".citations").getByRole("button", { name: "Importi", exact: true });
+    await citation.click();
+    await expect(page.locator(".extract [data-active=true]")).toContainText("1250");
+    fs.writeFileSync(csv, "Voce,Importo\nServizio Quercia,2600\n");
+    await citation.click();
+    await expect(page.locator(".citation-version")).toContainText("Il file sul disco è cambiato");
+    await expect(page.locator(".citation-version blockquote")).toContainText("1250");
+    await expect(page.getByRole("link", { name: "Apri file attuale" })).toBeVisible();
+  } finally {
+    await page.request.delete(`/api/matters/${id}`);
+    fs.unlinkSync(csv);
+    fs.rmdirSync(folder);
+  }
 });
 
 test("rinomina e modifica manuale della bozza persistono dopo il ricaricamento", async ({ page }) => {
@@ -1027,6 +1130,98 @@ test("durante la risposta si può già scrivere il messaggio successivo", async 
   await message.fill("Ripeti il termine di preavviso");
   await message.press("Enter");
   await expect(page.locator(".transcript .turn")).toHaveCount(3);
+});
+
+test("un documento citato rimosso dal contesto resta accessibile e può essere ripristinato", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Rimuovi dal contesto Contratto.pdf" }).click();
+  const detachedSummary = page.locator("details.detached-docs > summary");
+  await expect(detachedSummary).toContainText("Nella pratica, fuori dal contesto");
+  await expect(page.locator(".answer button", { hasText: "[1]" }).first()).toBeEnabled();
+  await page.locator(".answer button", { hasText: "[1]" }).first().click();
+  await expect(page.locator(".highlight")).toBeVisible();
+
+  await detachedSummary.click();
+  await page.locator(".detached-row", { hasText: "Contratto.pdf" }).getByRole("button", { name: "Nel contesto" }).click();
+  await expect(page.getByRole("button", { name: "Rimuovi dal contesto Contratto.pdf" })).toBeVisible();
+});
+
+test("l’esportazione PDF dall’editor laterale usa le modifiche live non salvate", async ({
+  page,
+}) => {
+  await page.route(/\/api\/sessions\/\d+$/, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const response = await route.fetch();
+    const session = await response.json();
+    const turn = {
+      id: 10001,
+      question: "Prepara una nota.",
+      text: "Nota pronta.",
+      mode: "local",
+      sources: [],
+      trace: [],
+      document: {
+        title: "Nota esportabile",
+        content: "Art. 1 · Oggetto: Testo iniziale della bozza.",
+      },
+    };
+    await route.fulfill({ response, json: { ...session, turns: [turn] } });
+  });
+
+  let exportedPayload: { title?: string; content?: string } | null = null;
+  await page.route("**/api/export/pdf", async (route) => {
+    exportedPayload = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/pdf",
+      body: Buffer.from("%PDF-1.4\n%%EOF"),
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Apri bozza Nota esportabile" }).click();
+  const pane = page.locator(".document-pane");
+  const editor = pane.getByRole("textbox", { name: "Testo della bozza" });
+  await expect(editor).toBeVisible();
+  await editor.getByText("Testo iniziale della bozza.").evaluate((node) => {
+    (node.parentElement as HTMLElement).focus();
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+  });
+  await page.keyboard.insertText("Clausola export live 991.");
+  await expect(editor).toContainText("Clausola export live 991.");
+
+  await pane.getByRole("button", { name: /^Esporta/ }).click();
+  await page.getByRole("menuitem", { name: "PDF", exact: true }).click();
+  await expect.poll(() => exportedPayload?.content ?? "").toContain("Clausola export live 991.");
+});
+
+test("navigare in una sottocartella azzera il filtro di ricerca file", async ({ page }) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "indice-folder-"));
+  const sub = path.join(folder, "Sottocartella");
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, "Verbale_sub.txt"), "Contenuto verbale sottocartella");
+  try {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Retrieval", exact: true }).first().click();
+    const dialog = page.getByRole("dialog", { name: "Area Retrieval" });
+    await dialog.getByRole("textbox", { name: "Percorso cartella" }).fill(folder);
+    await dialog.getByRole("button", { name: "Sfoglia computer" }).click();
+
+    const filterInput = dialog.getByRole("textbox", { name: "Filtra cartelle e file per nome" });
+    await filterInput.fill("Sottocartella");
+    await expect(filterInput).toHaveValue("Sottocartella");
+    await dialog.locator(".browser-entry", { hasText: "Sottocartella" }).click();
+    await expect(filterInput).toHaveValue("");
+    await expect(dialog.locator(".browser-file", { hasText: "Verbale_sub.txt" })).toBeVisible();
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test.describe("prima apertura", () => {

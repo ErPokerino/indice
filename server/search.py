@@ -78,6 +78,8 @@ def public(r, quote=None):
     }
     if r.get("retrieval_doc_id"):
         out["retrievalDocId"] = r["retrieval_doc_id"]
+        if r.get("digest"):
+            out["digest"] = r["digest"]
     return out
 
 

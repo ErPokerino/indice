@@ -307,6 +307,8 @@ def setup(con):
     _ensure_column(con, "docs", "rel_path", "TEXT")
     _ensure_column(con, "docs", "source_mtime", "REAL")
     _ensure_column(con, "sessions", "title_custom", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(con, "sessions", "disabled_tools", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(con, "retrieval_docs", "digest", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(con, "templates", "category", "TEXT NOT NULL DEFAULT 'Generale'")
     _ensure_column(
         con, "templates", "tone", "TEXT NOT NULL DEFAULT 'Professionale chiaro'"

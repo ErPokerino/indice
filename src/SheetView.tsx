@@ -37,7 +37,9 @@ export function SheetView({
   const name = sheets.has(tab) ? tab : sheets.keys().next().value || "";
   const sheet = sheets.get(name);
   const rows = Array.from(sheet?.keys() || []).sort((a, b) => a - b);
-  const visible = rows.slice(section * 25, (section + 1) * 25);
+  const maxSection = Math.max(0, Math.ceil(rows.length / 25) - 1);
+  const safeSection = Math.min(section, maxSection);
+  const visible = rows.slice(safeSection * 25, (safeSection + 1) * 25);
   const cols = Array.from(
     new Set(visible.flatMap((r) => Array.from(sheet!.get(r)!.keys()))),
   ).sort((a, b) => a.length - b.length || a.localeCompare(b));
@@ -59,8 +61,10 @@ export function SheetView({
       box.current.scrollLeft = Math.max(0, el.offsetLeft - 70);
       box.current.scrollTop = Math.max(0, el.offsetTop - 40);
     }
-  }, [rows.length, source, tab, section]);
-  if (!sheet) return <p className="muted">Apertura del foglio…</p>;
+  }, [rows.length, source, tab, safeSection]);
+  if (!sheet) return <p className="muted">Il foglio non contiene celle leggibili.</p>;
+  const rangeStart = safeSection * 25 + 1;
+  const rangeEnd = Math.min(rows.length, (safeSection + 1) * 25);
   return (
     <>
       <div className="sheet-toolbar">
@@ -76,19 +80,24 @@ export function SheetView({
             <option key={n}>{n}</option>
           ))}
         </select>
+        {rows.length > 0 && (
+          <span className="muted sheet-range">
+            Righe {rangeStart}–{rangeEnd} di {rows.length}
+          </span>
+        )}
         {rows.length > 25 && (
           <>
             <IconButton
               label="Righe precedenti"
-              disabled={!section}
-              onClick={() => setSection((n) => n - 1)}
+              disabled={!safeSection}
+              onClick={() => setSection(Math.max(0, safeSection - 1))}
             >
               <ChevronLeft />
             </IconButton>
             <IconButton
               label="Righe successive"
-              disabled={(section + 1) * 25 >= rows.length}
-              onClick={() => setSection((n) => n + 1)}
+              disabled={(safeSection + 1) * 25 >= rows.length}
+              onClick={() => setSection(Math.min(maxSection, safeSection + 1))}
             >
               <ChevronRight />
             </IconButton>

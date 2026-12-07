@@ -101,11 +101,8 @@ def _is_placeholder(val: str | None) -> bool:
 def _build_content_summary(title: str, content: str, compiled_fields: list[dict] | None) -> str:
     parts = [f"Titolo documento: {title.strip() or 'Documento compilato'}"]
     if compiled_fields:
-        kv_lines = [
-            f"- {f.get('field')}: {f.get('value')}"
-            for f in compiled_fields
-            if isinstance(f, dict) and f.get("field") and not _is_placeholder(str(f.get("value") or ""))
-        ]
+        values, _ = _parse_local_kv_and_tables(content, compiled_fields)
+        kv_lines = [f"- {field}: {value}" for field, value in values.items()]
         if kv_lines:
             parts.append("Campi strutturati rilevati:\n" + "\n".join(kv_lines[:80]))
     clean_body = (content or "").strip()
@@ -142,11 +139,16 @@ def _parse_local_kv_and_tables(content: str, compiled_fields: list[dict] | None)
             if rows:
                 tables.append(rows)
             continue
-        m_kv = re.match(r"^(?:[-*]\s+)?(?:\*\*|__)?([^*:\n]{2,60}?)(?:\*\*|__)?\s*[:=]\s*(.+)$", stripped)
+        m_kv = re.match(
+            r"^(?:[-*]\s+)?(?:\*\*|__)?([^*:\n]{2,60}?)(?:\*\*|__)?\s*[:=](?:\*\*|__)?\s*(.*)$",
+            stripped,
+        )
         if m_kv:
             k = _norm_key(m_kv.group(1))
             v = re.sub(r"(\*\*|__|~~)", "", m_kv.group(2)).strip()
-            if k and not _is_placeholder(v) and k not in kv:
+            if _is_placeholder(v):
+                kv.pop(k, None)
+            elif k:
                 kv[k] = v
         i += 1
     return kv, tables
@@ -218,7 +220,7 @@ def _cluster_coords(vals: list[float], tol: float = 2.0) -> list[float]:
     return [round(sum(g) / len(g), 1) for g in groups]
 
 
-def detect_vector_slots(doc: pymupdf.Document, max_pages: int = 8) -> list[PdfSlot]:
+def detect_vector_slots(doc: pymupdf.Document, max_pages: int = 6) -> list[PdfSlot]:
     """Extract fillable closed boxes and ruled write-lines across PDF pages."""
     all_slots: list[PdfSlot] = []
     counter = 1
@@ -669,7 +671,9 @@ def _fill_vector_slots(
         slots_by_page: dict[int, list[PdfSlot]] = {}
         for s in slots:
             slots_by_page.setdefault(s.page, []).append(s)
-        previews = _render_som_preview(doc, slots_by_page)
+        previews = _render_som_preview(doc, slots_by_page)[:6]
+        preview_pages = {pno for pno, _ in previews}
+        visible_slots = [s for s in slots if s.page in preview_pages]
         meta = [
             {
                 "id": s.slot_id,
@@ -680,7 +684,7 @@ def _fill_vector_slots(
                 "h": round(s.rect.height, 1),
                 "rotated": s.rotated,
             }
-            for s in slots
+            for s in visible_slots
         ]
         summary = _build_content_summary(title, content, compiled_fields)
         instructions = (
@@ -688,19 +692,19 @@ def _fill_vector_slots(
             "compilabile è contrassegnata in rosso con un codice univoco (F1, F2, ...).\n"
             "Associa i dati concreti del documento compilato ai rispettivi slotId rispettando queste regole:\n"
             "1. Compila le tabelle/liste dall'alto verso il basso una riga dopo l'altra; se una lista supera la "
-            "prima colonna (es. da 'Main Deck' a 'Main Deck Continued'), prosegui nella colonna di continuazione.\n"
-            "2. Nei campi formati da quadratini singoli adiacenti (es. caselle per cifre DCI o codice fiscale), "
+            "prima colonna (es. da 'Sezione A' a 'Sezione A (segue)'), prosegui nella colonna di continuazione.\n"
+            "2. Nei campi formati da quadratini singoli adiacenti (es. caselle per Codice Fiscale o Partita IVA), "
             "inserisci un solo carattere per ciascun slot in ordine di lettura.\n"
             "3. NON scrivere MAI segnaposti come '[DA COMPLETARE: ...]', 'N/A', 'TBD', '—' o stringhe vuote: se un "
             "dato non è noto o è segnato da completare, OMETTI lo slot per lasciarlo in bianco.\n"
-            "4. NON compilare sezioni riservate agli ufficiali/arbitri/ufficio (es. 'FOR OFFICIAL USE ONLY', "
-            "'Deck Check Rd #', 'Status', 'Judge') a meno che il documento compilato non fornisca valori reali espliciti.\n"
+            "4. NON compilare sezioni riservate all'ufficio o all'autorità ricevente (es. 'RISERVATO ALL’UFFICIO', "
+            "'Protocollo', 'Visto', 'Note dell’ente') a meno che il documento compilato non fornisca valori reali espliciti.\n"
             "5. Imposta align='center' per colonne numeriche strette o caselle singole (w <= 65), align='left' per i testi.\n"
             "6. Restituisci SOLO gli slot per cui hai un valore reale da scrivere."
         )
         user_parts: list[dict] = [
             {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png).decode("ascii")}}
-            for _, png in previews[:4]
+            for _, png in previews
         ]
         user_parts.append({"text": "Metadati degli slot visibili:\n" + json.dumps(meta, ensure_ascii=False)})
         user_parts.append({"text": summary})

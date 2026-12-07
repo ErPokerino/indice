@@ -19,7 +19,7 @@ L’interfaccia è organizzata in tre colonne:
 
 2. **Area centrale (Chat e Compositore):**
    - Cronologia dei turni con anteprima in streaming durante la generazione.
-   - Compositore con selettore **Modello Gemini** (*Hydrogen* o *Neon*), **Livello di pensiero** (predefinito *Basso* per risposte rapide), **Modalità vocale**, barra di stima del **Contesto**, e pulsanti rapidi per gli strumenti **Web** e **Retrieval**.
+   - Compositore con selettore **Modello Gemini** (*Hydrogen* o *Neon*), **Livello di pensiero** (predefinito *Basso* per risposte rapide), **Modalità vocale**, barra di stima del **Contesto**, e pulsanti **Web** e **Cartelle** per la chat aperta.
 
 3. **Pannello destro (Fonti o Editor Bozza):**
    - Scheda **Contesto:** documenti allegati alla conversazione attiva (con visualizzatore PDF/testo/tabelle, highlight delle citazioni e **nota/descrizione per l’assistente** associabile a ciascun file).
@@ -32,14 +32,14 @@ L’interfaccia è organizzata in tre colonne:
 
 ### Differenza tra Contesto e Area Retrieval
 - **Contesto:** contiene i documenti attivamente selezionati per la conversazione corrente. Tutti i documenti presenti in **Contesto** vengono passati ad ogni chiamata verso Gemini (sfruttando la *cache implicita del prefisso* di Gemini 4 per ridurre latenza e costi nei turni successivi della stessa chat). Ogni fonte supporta una **nota/descrizione** visibile sia all’orchestratore sia al modello in chat e voce.
-- **Area Retrieval:** raccoglie collegamenti a cartelle del computer (anche molto grandi, ad es. manuali, raccolte normative, archivi storici) **senza** copiarle né caricarle in blocco nel contesto di ogni turno. Ogni cartella può avere una **descrizione per l’assistente** che guida l’orchestratore (`use_retrieval`) e l’agente (`browse_library`) nella scelta delle fonti. Sfoglia sia sottocartelle sia i file presenti a ogni livello con formato e dimensione; cliccando direttamente sul **percorso di una cartella già collegata** (sia nella finestra **Area Retrieval** sia nella scheda laterale **Fonti → Retrieval**) è possibile esplorarne subito sottocartelle e file contenuti.
+- **Area Retrieval:** raccoglie collegamenti a cartelle del computer (anche molto grandi, ad es. manuali, raccolte normative, archivi storici) **senza** copiarle né caricarle in blocco nel contesto di ogni turno. Ogni cartella può avere una **descrizione per l’assistente** che guida l’orchestratore (`use_retrieval`) e l’agente (`browse_library`) nella scelta delle fonti. Il pulsante **Sfoglia computer** apre subito l’elenco delle cartelle (percorso scritto, ultima cartella visitata o cartella utente) e ogni riga si può scegliere al volo senza aprirla; le cartelle già collegate sono segnalate e non riproponibili, e il conteggio mostrato è quello dei **file indicizzabili**. Sfoglia sia sottocartelle sia i file presenti a ogni livello con formato e dimensione; cliccando direttamente sul **percorso di una cartella già collegata** (sia nella finestra **Area Retrieval** sia nella scheda laterale **Fonti → Retrieval**) è possibile esplorarne subito sottocartelle e file contenuti.
 
 ### Documenti scansionati, multimodalità e OCR
 - **Nei documenti nel Contesto:** PDF e immagini vengono inviati direttamente come allegati multimodali a Gemini. Anche un **PDF scansionato privo di testo estraibile** viene letto e compreso visivamente dal modello in ogni sua pagina; ciò che manca senza testo vettoriale/OCR è la ricerca lessicale sul testo estratto e l’evidenziazione automatica del singolo riquadro rettangolare sulla pagina.
-- **Nell’area Retrieval (prospettiva TO-BE):** la ricerca lessicale istantanea (`search_text`) si basa sul testo estratto. Per i PDF scansionati privi di strato testuale, il flusso agentico potrà comunque individuare il file tramite catalogo/percorso e ispezionarne le pagine visivamente con Gemini, mentre in roadmap è previsto un **OCR opzionale** per renderli pienamente ricercabili anche lessicalmente.
+- **Nell’area Retrieval:** la ricerca lessicale istantanea (`search_text`) si basa sul testo estratto. Per i PDF scansionati privi di strato testuale e per le immagini, il flusso agentico già individua il file tramite catalogo/percorso e ne ispeziona le pagine visivamente con Gemini (`read_pages` allega le immagini delle pagine); in roadmap è previsto un **OCR opzionale** per renderli pienamente ricercabili anche lessicalmente.
 
 ### Verifica delle citazioni
-Ogni risposta documentale usa marcatori in linea `[1]`, `[2]` collegati al passaggio e alla pagina esatta nel pannello **Fonti**. Prima di salvare il turno, il backend (`verify`) controlla che ogni ID esista nel catalogo del turno e che le citazioni testuali corrispondano ai passaggi originali. A fondo risposta l’interfaccia mostra **un solo riferimento cliccabile per ciascun documento citato**, mantenendo gli indici puntuali in linea nel testo.
+Ogni risposta documentale usa marcatori in linea `[1]`, `[2]` collegati al passaggio e alla pagina esatta nel pannello **Fonti**. Prima di salvare il turno, il backend (`verify`) controlla che ogni ID esista nel catalogo del turno e che le citazioni testuali corrispondano ai passaggi originali. Per le nuove citazioni da cartelle collegate, Indice controlla l’impronta del file prima di aprirlo. Se il file cambia, resta consultabile l’estratto e si può aprire una copia identica già caricata nella pratica, quando presente. A fondo risposta l’interfaccia mostra **un solo riferimento cliccabile per ciascun documento citato**, mantenendo gli indici puntuali in linea nel testo.
 
 ---
 
@@ -49,15 +49,15 @@ A differenza di una pipeline rigida che esegue sempre tutte le ricerche, **Indic
 
 L’utente mantiene sempre il controllo esplicito sugli strumenti:
 - Da **Configurazione → Strumenti**, abilitando o disabilitando **Ricerca web** e **Retrieval**.
-- Direttamente sotto al compositore tramite i pulsanti rapidi **Web** e **Retrieval**.
+- Sotto al compositore, **Web** e **Cartelle** sospendono o riattivano gli strumenti nella sola chat aperta.
 
-Se uno strumento è disabilitato, l’orchestratore **non può usarlo** nemmeno se richiesto in chat.
+La disattivazione in Configurazione vale per tutte le chat. Se manca una query web preparata, Indice mostra il testo da rivedere e attende la conferma prima di avviare la ricerca.
 
 ### 3.1 Tool `Ricerca web`
 - **Come si attiva:** con il toggle **Web** attivo. Funziona **subito con la chiave Gemini configurata** tramite **Google Search nativo** (`tools: [{"google_search": {}}]`); in alternativa, in **Configurazione → Integrazioni**, l’utente può opzionalmente inserire una chiave **Tavily** (`tvly-...`) per usare Tavily come motore di ricerca esterno.
 - **Come ragiona l’orchestratore:**
   1. Se la domanda riguarda solo i documenti allegati, saluti o riformulazioni di una bozza, `use_web = false` (nessuna chiamata esterna).
-  2. Se servono fatti pubblici aggiornati, norme vigenti, giurisprudenza recente o notizie esterne (tenendo conto della data odierna), imposta `use_web = true` e genera **1–3 query mirate** prive di dati riservati dei clienti.
+  2. Se servono fatti pubblici aggiornati, norme vigenti, giurisprudenza recente o notizie esterne, imposta `use_web = true`. Il modello riceve istruzioni per formulare **1–3 query mirate** omettendo i dati riservati. Se il modello non propone una query o ripete la domanda, Indice chiede di rivedere il testo prima di inviarlo al motore di ricerca.
 - **Cosa entra nel contesto:** fino a 8 fonti web validate (`http`/`https`) con titolo, sito ed estratto, citabili nel testo con `[Web N]` e visibili nella sezione **Fonti web** con link esterni cliccabili. In caso di errore (chiave non valida, rete assente, quota), l’errore viene mostrato in chiaro nella scheda **Fonti web** della risposta e nei **Dettagli** del turno.
 
 ### 3.2 Tool `Retrieval` (Retrieval Agentico Veloce — Attivo)
@@ -67,6 +67,7 @@ Il motore di **Retrieval agentico in modalità veloce** (`server/retrieval.py`) 
 1. **Indicizzazione leggera in background (a costo zero per la chat):**
    - Appena colleghi o aggiorni una cartella (o all’avvio dell’app), un worker locale estrae il **testo per pagina**, genera un **indice full-text SQLite FTS5** (`retrieval_fts`) e legge **indice/capitoli (TOC)** dei documenti (`retrieval_docs`, `retrieval_pages`) senza copiare i file in `.indice/files`.
    - **Nessun embedding pesante sincrono** in chat e aggiornamento incrementale sui soli file nuovi o modificati.
+   - **Avanzamento visibile:** appena l’indicizzazione parte la finestra **Area Retrieval** si chiude e nell’intestazione della chat compare una barra con cartella, file esaminati sul totale e percentuale; la barra scompare da sola quando tutte le cartelle sono pronte. Lo stesso avanzamento è riportato sulla scheda di ogni cartella (finestra **Area Retrieval** e scheda laterale **Fonti → Retrieval**). Mettere in pausa una cartella ferma anche l’indicizzazione in corso, che riparte alla riattivazione.
 2. **Loop agentico veloce (massimo 4 iterazioni controllate):**
    Quando l’orchestratore attiva `use_retrieval = true`, un sub-agente veloce (`gemini-4-hydrogen`, livello `low`) esplora l’archivio con **4 micro-tool mirati**:
    - `browse_library(folder?, query?)`: consulta l’elenco dei file collegati, cartelle, `doc_id` e numero pagine (capisce *quali* documenti esistono, rispondendo subito a domande di catalogo come *«a quali libri hai accesso?»*).

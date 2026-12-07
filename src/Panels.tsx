@@ -11,10 +11,13 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  HardDrive,
   KeyRound,
   Monitor,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   StickyNote,
@@ -24,13 +27,14 @@ import {
 import {
   api,
   err,
+  isFolderIndexing,
   type Config,
   type Folder as FolderItem,
   type Session,
   type Studio,
   type Template,
 } from "./types";
-import { ConfirmModal, Modal, Picker } from "./ui";
+import { ConfirmModal, Modal, Picker, ProgressTrack } from "./ui";
 import { WebCredentials } from "./WebSearch";
 import { THEMES, type ThemePreference } from "./Theme";
 
@@ -257,6 +261,7 @@ export function Settings({
             Prompt di sistema <span className="quiet">v{v.version}</span>
             <textarea
               rows={5}
+              maxLength={40000}
               value={v.prompt}
               onChange={(e) => patch({ prompt: e.target.value })}
             />
@@ -286,9 +291,7 @@ export function Settings({
       {tab === "Strumenti" && (
         <>
           <p className="muted">
-            Strumenti a disposizione dell&apos;orchestratore per decidere come rispondere ai prossimi messaggi.
-            Gli stessi interruttori sono sotto il compositore: valgono per <strong>tutte</strong> le pratiche e
-            conversazioni, non solo per quella aperta.
+            Scegli gli strumenti disponibili per lo studio. Nella singola chat puoi sospenderli e riattivarli.
           </p>
           {Object.entries(studio.tools).map(([k, l]) => (
             <div className="tool-row" key={k}>
@@ -486,7 +489,7 @@ export function DocumentModels({
         if (uploaded > 0) {
           setPendingFiles(remaining.slice(uploaded));
         }
-        await refresh();
+        await refresh().catch(() => undefined);
       }
       setError(err(e));
     } finally {
@@ -531,11 +534,11 @@ export function DocumentModels({
         r.mode === "gemini"
           ? `Campi precompilati da «${r.sourceName}»` +
               (r.canAttachAsExample
-                ? " — file aggiunto in fondo tra i File di riferimento (puoi rimuoverlo prima di salvare)."
+                ? " — file aggiunto in cima tra i File allegati (puoi rimuoverlo prima di salvare)."
                 : ". Verifica o modifica i campi e poi salva.")
           : `Campi preliminari estratti localmente da «${r.sourceName}»` +
               (r.canAttachAsExample
-                ? " — file aggiunto in fondo tra i File di riferimento (puoi rimuoverlo prima di salvare)."
+                ? " — file aggiunto in cima tra i File allegati (puoi rimuoverlo prima di salvare)."
                 : ". Completa i dettagli e clicca Salva modello."),
       );
     } catch (e) {
@@ -789,6 +792,7 @@ export function DocumentModels({
                 Nome
                 <input
                   required
+                  maxLength={160}
                   value={editing.name}
                   onChange={(e) => set({ ...editing, name: e.target.value })}
                 />
@@ -914,6 +918,7 @@ export function DocumentModels({
                   <input
                     aria-label="Nome caratteristica"
                     placeholder="Es. Lunghezza massima"
+                    maxLength={120}
                     value={attr.key}
                     onChange={(e) => {
                       const next = [...(editing.custom_attrs || [])];
@@ -924,6 +929,7 @@ export function DocumentModels({
                   <input
                     aria-label="Valore caratteristica"
                     placeholder="Es. 2 pagine con tabella finale"
+                    maxLength={500}
                     value={attr.value}
                     onChange={(e) => {
                       const next = [...(editing.custom_attrs || [])];
@@ -1159,9 +1165,56 @@ function formatFileSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function normalizePath(value: string) {
+  return value.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
 function isSameFolderRoot(current: string, root: string) {
-  const norm = (s: string) => s.trim().replace(/[\\/]+$/, "").toLowerCase();
-  return norm(current) === norm(root);
+  return normalizePath(current) === normalizePath(root);
+}
+
+const BROWSE_START_KEY = "indice.browseStart";
+
+/** Ultima cartella visitata: il browser riparte da dove si era arrivati. */
+function lastBrowseStart() {
+  try {
+    return localStorage.getItem(BROWSE_START_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberBrowseStart(value: string) {
+  try {
+    if (value) localStorage.setItem(BROWSE_START_KEY, value);
+  } catch {
+    /* Storage non disponibile: la preferenza vale solo per questa sessione. */
+  }
+}
+
+/** Avanzamento dell'indicizzazione di una singola cartella. */
+export function FolderIndexProgress({
+  folder,
+  compact = false,
+}: {
+  folder: FolderItem;
+  compact?: boolean;
+}) {
+  if (!isFolderIndexing(folder)) return null;
+  const progress = folder.indexProgress;
+  const ratio =
+    progress && progress.total > 0 ? Math.min(1, progress.done / progress.total) : null;
+  const label = `Indicizzazione di ${folder.label}`;
+  return (
+    <div className={"index-progress" + (compact ? " compact" : "")}>
+      <ProgressTrack ratio={ratio} label={label} />
+      <small>
+        {ratio === null
+          ? "Lettura dei file in corso…"
+          : `${progress!.done} di ${progress!.total} file · ${Math.round(ratio * 100)}%`}
+      </small>
+    </div>
+  );
 }
 
 export function FoldersPanel({
@@ -1181,6 +1234,8 @@ export function FoldersPanel({
     [folderNote, setFolderNote] = useState(""),
     [editingFolderNoteId, setEditingFolderNoteId] = useState<number | null>(null),
     [editingFolderNoteDraft, setEditingFolderNoteDraft] = useState(""),
+    [editingFolderLabelId, setEditingFolderLabelId] = useState<number | null>(null),
+    [editingFolderLabelDraft, setEditingFolderLabelDraft] = useState(""),
     [recursive, setRecursive] = useState(true),
     [browsing, setBrowsing] = useState(false),
     [browseData, setBrowseData] = useState<BrowseResult | null>(null),
@@ -1193,6 +1248,9 @@ export function FoldersPanel({
     [confirmUnlink, setConfirmUnlink] = useState<FolderItem | null>(null),
     [statusMsg, setStatusMsg] = useState(""),
     [error, setError] = useState("");
+  const browseSerial = useRef(0);
+  const inspectSerial = useRef(0);
+  const browserRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setFolders(session.folders || []);
@@ -1200,6 +1258,7 @@ export function FoldersPanel({
 
   async function openFolderInspect(f: FolderItem, targetPath?: string) {
     if (!f.exists) return;
+    const token = ++inspectSerial.current;
     setInspectFolderId(f.id);
     setInspectLoading(true);
     setInspectError("");
@@ -1207,11 +1266,11 @@ export function FoldersPanel({
       const r = await api<BrowseResult>(
         "/fs/browse?path=" + encodeURIComponent(targetPath ?? f.path),
       );
-      setInspectData(r);
+      if (inspectSerial.current === token) setInspectData(r);
     } catch (e) {
-      setInspectError(err(e));
+      if (inspectSerial.current === token) setInspectError(err(e));
     } finally {
-      setInspectLoading(false);
+      if (inspectSerial.current === token) setInspectLoading(false);
     }
   }
 
@@ -1224,6 +1283,7 @@ export function FoldersPanel({
   }, [initialInspectFolderId]);
 
   async function loadBrowse(targetPath = "", filter = "", quiet = false) {
+    const token = ++browseSerial.current;
     if (!quiet) setBusy(true);
     setError("");
     try {
@@ -1232,25 +1292,78 @@ export function FoldersPanel({
           encodeURIComponent(targetPath) +
           (filter.trim() ? "&q=" + encodeURIComponent(filter.trim()) : ""),
       );
+      if (browseSerial.current !== token) return;
       setBrowseData(r);
       setBrowsing(true);
+      rememberBrowseStart(r.current);
     } catch (e) {
+      if (browseSerial.current !== token) return;
       if (targetPath.trim()) {
         try {
           const fallback = await api<BrowseResult>("/fs/browse?path=");
+          if (browseSerial.current !== token) return;
           setBrowseData(fallback);
           setBrowsing(true);
           setStatusMsg("Percorso iniziale non trovato: aperto l'elenco principale.");
           return;
         } catch (fallbackErr) {
-          setError(err(fallbackErr));
+          if (browseSerial.current === token) setError(err(fallbackErr));
           return;
         }
       }
       setError(err(e));
     } finally {
-      if (!quiet) setBusy(false);
+      if (!quiet && browseSerial.current === token) setBusy(false);
     }
+  }
+
+  function navigateBrowse(targetPath: string) {
+    setBrowseFilter("");
+    void loadBrowse(targetPath, "");
+  }
+
+  /**
+   * Apre subito l'elenco del computer: parte dal percorso scritto, altrimenti
+   * dall'ultima cartella visitata e in mancanza di tutto dalla cartella utente,
+   * così il primo clic mostra già cartelle vere e non solo le lettere dei dischi.
+   */
+  async function openBrowser() {
+    setBrowseFilter("");
+    await loadBrowse(path.trim() || lastBrowseStart() || "~", "");
+    requestAnimationFrame(() =>
+      browserRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+    );
+  }
+
+  function closeBrowser() {
+    browseSerial.current += 1;
+    setBrowsing(false);
+    setBrowseFilter("");
+  }
+
+  // Prima cartella da collegare: il browser e' gia' aperto, senza un clic in piu'.
+  useEffect(() => {
+    if (initialInspectFolderId || (session.folders || []).length) return;
+    void openBrowser();
+  }, []);
+
+  /** Percorsi gia' collegati a questa pratica: non vanno proposti due volte. */
+  const linkedPaths = useMemo(
+    () => new Set(folders.map((f) => normalizePath(f.path))),
+    [folders],
+  );
+
+  const pathAlreadyLinked = Boolean(path.trim()) && linkedPaths.has(normalizePath(path));
+
+  function chooseFolderPath(target: string, detectedFiles?: number) {
+    setPath(target);
+    closeBrowser();
+    setStatusMsg(
+      `Cartella scelta: ${target}` +
+        (detectedFiles
+          ? ` · ${detectedFiles} ${detectedFiles === 1 ? "file indicizzabile" : "file indicizzabili"} al primo livello`
+          : ""),
+    );
   }
 
   // Il filtro viaggia sul server: raggiunge anche le voci oltre il limite dell'elenco.
@@ -1282,12 +1395,14 @@ export function FoldersPanel({
       setPath("");
       setLabel("");
       setFolderNote("");
-      setBrowsing(false);
-      setBrowseFilter("");
+      closeBrowser();
       setStatusMsg(
         `«${r.folder.label}» aggiunta all'area Retrieval (${r.sync.fileCount} file rilevati).`,
       );
       await onReload();
+      // L'indicizzazione e' partita in background: la finestra si chiude e il
+      // lavoro resta visibile nella barra di avanzamento dell'intestazione.
+      close();
     } catch (e) {
       setError(err(e));
     } finally {
@@ -1303,6 +1418,39 @@ export function FoldersPanel({
         note: editingFolderNoteDraft,
       });
       setEditingFolderNoteId(null);
+      await onReload();
+    } catch (e) {
+      setError(err(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveFolderLabel(f: FolderItem) {
+    const cleaned = editingFolderLabelDraft.trim();
+    if (!cleaned) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/matters/${session.matter}/folders/${f.id}`, "PUT", {
+        label: cleaned,
+      });
+      setEditingFolderLabelId(null);
+      await onReload();
+    } catch (e) {
+      setError(err(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleRecursive(f: FolderItem) {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/matters/${session.matter}/folders/${f.id}`, "PUT", {
+        recursive: !f.recursive,
+      });
       await onReload();
     } catch (e) {
       setError(err(e));
@@ -1340,6 +1488,8 @@ export function FoldersPanel({
           (r.sync.limited ? " Limite di scansione raggiunto." : ""),
       );
       await onReload();
+      // Come per l'aggiunta: la reindicizzazione prosegue in background.
+      close();
     } catch (e) {
       setError(err(e));
     } finally {
@@ -1386,7 +1536,59 @@ export function FoldersPanel({
               <div className="folder-title">
                 <FolderSearch size={17} />
                 <div>
-                  <strong>{f.label}</strong>
+                  {editingFolderLabelId === f.id ? (
+                    <div className="folder-label-edit">
+                      <input
+                        aria-label={"Nome cartella " + f.label}
+                        maxLength={160}
+                        value={editingFolderLabelDraft}
+                        disabled={busy}
+                        onChange={(e) => setEditingFolderLabelDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void saveFolderLabel(f);
+                          } else if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setEditingFolderLabelId(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={busy}
+                        onClick={() => setEditingFolderLabelId(null)}
+                      >
+                        Annulla
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn primary-mini"
+                        disabled={busy || !editingFolderLabelDraft.trim()}
+                        onClick={() => void saveFolderLabel(f)}
+                      >
+                        Salva
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="folder-label-row">
+                      <strong>{f.label}</strong>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={"Rinomina cartella " + f.label}
+                        title="Rinomina cartella"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingFolderLabelId(f.id);
+                          setEditingFolderLabelDraft(f.label);
+                        }}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="folder-path folder-path-btn mono-path"
@@ -1413,7 +1615,7 @@ export function FoldersPanel({
                   "status-pill " +
                   (!f.exists || f.indexStatus === "error"
                     ? "risk-high"
-                    : !f.enabled || f.indexStatus === "indexing" || f.indexStatus === "idle"
+                    : !f.enabled || f.indexStatus === "indexing" || f.indexStatus === "idle" || f.indexStatus === "partial"
                       ? "risk-mid"
                       : "risk-low")
                 }
@@ -1424,13 +1626,14 @@ export function FoldersPanel({
                     ? "In pausa"
                     : f.indexStatus === "ready"
                       ? "Pronta"
+                      : f.indexStatus === "partial" ? "Parziale"
                       : f.indexStatus === "error"
                         ? "Errore indice"
                         : "Indicizzazione…"}
               </span>
             </div>
             <div className="folder-meta">
-              <span>{f.fileCount} file rilevati</span>
+              <span>{f.indexStatus === "partial" ? `${f.indexedFiles} di ${f.fileCount} file indicizzati` : `${f.fileCount} file rilevati`}</span>
               {f.indexStatus === "ready" && (f.indexedPages ?? 0) > 0 && (
                 <span>{f.indexedPages} pagine indicizzate</span>
               )}
@@ -1441,7 +1644,8 @@ export function FoldersPanel({
                 </span>
               )}
             </div>
-            {f.indexError && <p className="tool-hint">{f.indexError}</p>}
+            <FolderIndexProgress folder={f} />
+            {f.indexError && <p className="index-errors">{f.indexError}</p>}
             {editingFolderNoteId === f.id ? (
               <div className="source-note-editor">
                 <textarea
@@ -1490,20 +1694,33 @@ export function FoldersPanel({
               )
             )}
             <div className="folder-actions">
-              <label className="inline-check">
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={f.enabled}
-                  disabled={busy}
-                  onChange={() => void toggleEnabled(f)}
-                />
-                Attiva in Retrieval
-              </label>
+              <div className="folder-switches">
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={f.enabled}
+                    disabled={busy}
+                    onChange={() => void toggleEnabled(f)}
+                  />
+                  Attiva in Retrieval
+                </label>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={f.recursive}
+                    disabled={busy}
+                    onChange={() => void toggleRecursive(f)}
+                  />
+                  Sottocartelle
+                </label>
+              </div>
               <div className="inline-actions">
                 <button
                   type="button"
                   className="mini-btn"
+                  aria-expanded={editingFolderNoteId === f.id}
                   disabled={busy}
                   onClick={() => {
                     if (editingFolderNoteId === f.id) {
@@ -1520,6 +1737,7 @@ export function FoldersPanel({
                 <button
                   type="button"
                   className="mini-btn"
+                  aria-expanded={isInspecting}
                   disabled={busy || !f.exists}
                   onClick={() => {
                     if (isInspecting) {
@@ -1541,7 +1759,7 @@ export function FoldersPanel({
                   onClick={() => void syncNow(f)}
                 >
                   <RefreshCw size={13} />
-                  Aggiorna
+                  {f.indexStatus === "partial" ? "Riprova indicizzazione" : "Aggiorna"}
                 </button>
                 <button
                   type="button"
@@ -1636,13 +1854,13 @@ export function FoldersPanel({
           <div className="subtle-box">
             <strong>Nessuna cartella nell&apos;area Retrieval</strong>
             <p>
-              Sfoglia il computer o inserisci il percorso di una cartella locale per aggiungerla all&apos;area Retrieval.
+              Scegli una cartella dall&apos;elenco del computer qui sotto, oppure incolla il percorso.
             </p>
           </div>
         )}
       </div>
 
-      {statusMsg && <p className="info-msg">{statusMsg}</p>}
+      {statusMsg && <p className="info-msg" role="status">{statusMsg}</p>}
       {error && <p role="alert">{error}</p>}
 
       <form
@@ -1657,6 +1875,7 @@ export function FoldersPanel({
           <input
             aria-label="Percorso cartella"
             placeholder="Es. C:\Users\Nome\Documenti\Pratica_Orione"
+            maxLength={1000}
             value={path}
             onChange={(e) => setPath(e.target.value)}
             required
@@ -1664,8 +1883,11 @@ export function FoldersPanel({
           <button
             type="button"
             className="outline"
+            aria-expanded={browsing}
+            aria-controls="retrieval-browser"
             disabled={busy}
-            onClick={() => void loadBrowse(path)}
+            title="Apri l'elenco delle cartelle del computer"
+            onClick={() => void openBrowser()}
           >
             <FolderOpen size={15} />
             Sfoglia computer
@@ -1675,17 +1897,20 @@ export function FoldersPanel({
         {browsing && browseData && (() => {
           const browseEntries = browseData.entries ?? [];
           const browseFiles = browseData.files ?? [];
+          const indexableFiles = browseData.supportedFilesCount ?? browseFiles.filter((x) => x.supported).length;
           const totalFiles = browseData.totalFilesCount ?? browseFiles.length;
+          const alreadyLinked = Boolean(browseData.current) && linkedPaths.has(normalizePath(browseData.current));
           return (
-            <div className="browser-box">
+            <div className="browser-box" id="retrieval-browser" ref={browserRef} aria-busy={busy}>
               <div className="browser-head">
-                <strong>{browseData.current || "Risorse del computer"}</strong>
+                <strong className="mono-path">{browseData.current || "Risorse del computer"}</strong>
                 <div className="inline-actions">
                   {browseData.current && (
                     <button
                       type="button"
                       className="mini-btn"
-                      onClick={() => void loadBrowse(browseData.parent || "")}
+                      disabled={busy}
+                      onClick={() => navigateBrowse(browseData.parent || "")}
                     >
                       Su
                     </button>
@@ -1694,24 +1919,49 @@ export function FoldersPanel({
                     <button
                       type="button"
                       className="mini-btn primary-mini"
-                      onClick={() => {
-                        setPath(browseData.current);
-                        setBrowsing(false);
-                      }}
+                      disabled={busy || alreadyLinked}
+                      title={
+                        alreadyLinked
+                          ? "Cartella già collegata a questa pratica"
+                          : `${indexableFiles} file indicizzabili su ${totalFiles} al primo livello`
+                      }
+                      onClick={() => chooseFolderPath(browseData.current, indexableFiles)}
                     >
                       <Check size={13} />
-                      Seleziona questa cartella ({totalFiles} file)
+                      {alreadyLinked
+                        ? "Già collegata"
+                        : `Scegli questa cartella (${indexableFiles} ${
+                            indexableFiles === 1 ? "file indicizzabile" : "file indicizzabili"
+                          })`}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={busy}
+                    onClick={closeBrowser}
+                  >
+                    Chiudi elenco
+                  </button>
                 </div>
               </div>
               <div className="browser-shortcuts">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={busy}
+                  onClick={() => navigateBrowse("")}
+                >
+                  <HardDrive size={12} />
+                  Dischi
+                </button>
                 {(browseData.shortcuts ?? []).map((sc) => (
                   <button
                     type="button"
                     key={sc.path}
                     className="mini-btn"
-                    onClick={() => void loadBrowse(sc.path)}
+                    disabled={busy}
+                    onClick={() => navigateBrowse(sc.path)}
                   >
                     {sc.label}
                   </button>
@@ -1739,18 +1989,40 @@ export function FoldersPanel({
               )}
               <BrowseNotice data={browseData} />
               <div className="browser-entries">
-                {browseEntries.map((entry) => (
-                  <button
-                    type="button"
-                    key={entry.path}
-                    className="browser-entry"
-                    onClick={() => void loadBrowse(entry.path)}
-                  >
-                    <Folder size={14} />
-                    <span>{entry.name}</span>
-                    {entry.files > 0 && <small>{entry.files} file</small>}
-                  </button>
-                ))}
+                {browseEntries.map((entry) => {
+                  const entryLinked = linkedPaths.has(normalizePath(entry.path));
+                  return (
+                    <div className="browser-entry-row" key={entry.path}>
+                      <button
+                        type="button"
+                        className="browser-entry"
+                        disabled={busy}
+                        title={"Apri " + entry.path}
+                        onClick={() => navigateBrowse(entry.path)}
+                      >
+                        <Folder size={14} />
+                        <span>{entry.name}</span>
+                        {entry.files > 0 && <small>{entry.files} file</small>}
+                      </button>
+                      {browseData.current && (
+                        entryLinked ? (
+                          <span className="browser-entry-linked">Collegata</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn browser-entry-pick"
+                            disabled={busy}
+                            title={"Scegli " + entry.path + " senza aprirla"}
+                            onClick={() => chooseFolderPath(entry.path)}
+                          >
+                            <Check size={12} />
+                            Scegli
+                          </button>
+                        )
+                      )}
+                    </div>
+                  );
+                })}
                 {browseFiles.map((f) => (
                   <div
                     key={f.name}
@@ -1779,6 +2051,7 @@ export function FoldersPanel({
             Nome descrittivo (opzionale)
             <input
               placeholder="Es. Contratti 2025"
+              maxLength={160}
               value={label}
               onChange={(e) => setLabel(e.target.value)}
             />
@@ -1804,8 +2077,13 @@ export function FoldersPanel({
           />
         </label>
 
-        <footer className="actions">
-          <button className="primary" disabled={busy || !path.trim()}>
+        <footer className="actions folder-form-actions">
+          {pathAlreadyLinked && (
+            <small className="muted compact">
+              Questa cartella è già collegata alla pratica.
+            </small>
+          )}
+          <button className="primary" disabled={busy || !path.trim() || pathAlreadyLinked}>
             <FolderPlus size={15} />
             Aggiungi a Retrieval
           </button>
@@ -1848,19 +2126,29 @@ export function Practices({
     } | null>(null);
 
   async function open(m: number) {
-    const existing = studio.sessions.find((s) => s.matter === m);
-    if (existing) {
-      await activate(existing.id);
-      return;
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const existing = studio.sessions.find((s) => s.matter === m);
+      if (existing) {
+        await activate(existing.id);
+        return;
+      }
+      // Pratica senza conversazioni: ne apre una nuova invece di non reagire al click.
+      const created = await api<{ id: number }>(`/matters/${m}/sessions`, "POST", {
+        name: "Nuova conversazione",
+      });
+      await activate(created.id);
+    } catch (e) {
+      setError(err(e));
+    } finally {
+      setBusy(false);
     }
-    // Pratica senza conversazioni: ne apre una nuova invece di non reagire al click.
-    const created = await api<{ id: number }>(`/matters/${m}/sessions`, "POST", {
-      name: "Nuova conversazione",
-    });
-    await activate(created.id);
   }
 
   async function add() {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
@@ -1892,7 +2180,7 @@ export function Practices({
 
   return (
     <>
-      <Modal title="Pratiche" description="Apri una pratica o creane una nuova." onClose={close}>
+      <Modal title="Pratiche" description="Apri una pratica o creane una nuova." onClose={() => { if (!busy) close(); }}>
         <div className="practice-list">
           {studio.matters.map((m) => (
             <div
@@ -1904,7 +2192,8 @@ export function Practices({
               <button
                 type="button"
                 className="list-button"
-                onClick={() => void open(m.id).catch((e) => setError(err(e)))}
+                disabled={busy}
+                onClick={() => void open(m.id)}
               >
                 <Folder size={17} />
                 <div className="practice-info">
@@ -1942,6 +2231,7 @@ export function Practices({
           <label>
             Nuova pratica
             <input
+              data-dialog-focus={!studio.matters.length ? "true" : undefined}
               placeholder="Nome della pratica"
               maxLength={160}
               required
@@ -2001,7 +2291,7 @@ export function UploadPanel({
   close,
 }: {
   session: Session;
-  complete: (s: Session) => void;
+  complete: (s: Session, isFinal?: boolean) => void;
   close: () => void;
 }) {
   const [queue, setQueue] = useState<QueuedUpload[]>([]),
@@ -2041,6 +2331,7 @@ export function UploadPanel({
     if (pending || !ready.length) return;
     setPending(true);
     let failed = 0;
+    let lastSession: Session | null = null;
     for (const item of ready) {
       update(item.key, { status: "uploading", issue: "" });
       try {
@@ -2052,15 +2343,17 @@ export function UploadPanel({
           "POST",
           data,
         );
-        complete(r.session);
+        lastSession = r.session;
+        complete(r.session, false);
         update(item.key, { status: "done" });
       } catch (e) {
         failed++;
         update(item.key, { status: "error", issue: err(e) });
       }
     }
+    if (lastSession) complete(lastSession, true);
     setPending(false);
-    if (!failed) close();
+    if (!failed && !rejected.length) close();
   }
 
   return (
@@ -2113,12 +2406,25 @@ export function UploadPanel({
               item.issue
             )}
           </span>
+          {item.status === "error" && !uploadIssue(item.file) && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={"Riprova caricamento " + item.file.name}
+              title="Riprova"
+              disabled={pending}
+              onClick={() => update(item.key, { status: "pending", issue: "" })}
+            >
+              <RotateCcw size={13} />
+            </button>
+          )}
           {item.status !== "uploading" && item.status !== "done" && (
             <button
               type="button"
               className="icon-btn"
               aria-label={"Togli dalla coda " + item.file.name}
               title="Togli dalla coda"
+              disabled={pending}
               onClick={() => setQueue((current) => current.filter((q) => q.key !== item.key))}
             >
               <Trash2 size={13} />
@@ -2129,8 +2435,8 @@ export function UploadPanel({
       {rejected.length > 0 && !pending && (
         <p className="muted compact" role="status">
           {rejected.length === 1
-            ? "1 file non può essere caricato: toglilo dalla coda o sostituiscilo."
-            : rejected.length + " file non possono essere caricati: toglili dalla coda o sostituiscili."}
+            ? "1 file non può essere caricato: toglilo dalla coda o riprova."
+            : rejected.length + " file non possono essere caricati: toglili dalla coda o riprova."}
         </p>
       )}
       <footer className="actions">
@@ -2138,6 +2444,7 @@ export function UploadPanel({
           {ready.length === 1 ? "1 file pronto" : ready.length + " file pronti"}
         </span>
         <button
+          type="button"
           className="primary"
           onClick={() => void run()}
           disabled={pending || !ready.length}

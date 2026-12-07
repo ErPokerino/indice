@@ -157,6 +157,8 @@ def prepare(con, sid, form, route_live=False, preview=False, progress=None):
         raise HTTPException(404, "Conversazione non trovata.")
     session = dict(row)
     cfg = settings(con)
+    disabled_tools = json.loads(row["disabled_tools"])
+    cfg["tools"] = [tool for tool in cfg["tools"] if tool not in disabled_tools]
     doclist = rows(
         con,
         "SELECT d.* FROM docs d WHERE d.matter=? ORDER BY d.id",
@@ -195,8 +197,11 @@ def prepare(con, sid, form, route_live=False, preview=False, progress=None):
     if progress:
         progress("planning")
     plan = plan_turn(
-        row["model"], q, context_docs, retrieval_folders, history, cfg, route_live=route_live
+        row["model"], q, context_docs, retrieval_folders, history, cfg,
+        route_live=route_live, reviewed_web_query=getattr(form, "reviewed_web_query", None),
     )
+    if plan["use_web"] and not plan["web_queries"]:
+        raise HTTPException(409, {"code": "review_web_query", "suggestion": " ".join(q.split())[:300]})
     exec_res = execute_plan(
         con, row["matter"], plan, selected, preview=preview, progress=progress
     )
@@ -317,7 +322,15 @@ def prepare(con, sid, form, route_live=False, preview=False, progress=None):
         if (d["mime"] or "").startswith("image/") or d["mime"] == "application/pdf"
     ]
     directory = data_dir() / "files"
-    media_sizes = [(directory / d["file"]).stat().st_size for d in multimedia]
+    media_sizes = []
+    for d in multimedia:
+        fpath = directory / d["file"]
+        if not fpath.is_file():
+            raise HTTPException(
+                409,
+                f"Il file originale di «{d['name']}» non è più disponibile su disco. Rimuovilo dal contesto o ricaricalo.",
+            )
+        media_sizes.append(fpath.stat().st_size)
     external = sum(media_sizes) > 8 * 1024 * 1024
     for d in multimedia:
         doc_note = (d.get("note") or "").strip()
@@ -701,6 +714,16 @@ def _loose_norm(s: str) -> str:
     return " ".join(cleaned.split()).casefold()
 
 
+def _contains_quote(passage: str, quote: str) -> bool:
+    if not quote or quote not in passage:
+        return False
+    if not (quote[0].isdigit() or quote[-1].isdigit()):
+        return True
+    prefix = r"(?<!\d)" if quote[0].isdigit() else ""
+    suffix = r"(?!\d)" if quote[-1].isdigit() else ""
+    return re.search(prefix + re.escape(quote) + suffix, passage) is not None
+
+
 def verify(answer, by_id, web_ids=()):
     normalized = lambda s: " ".join(s.split())
     sources = []
@@ -716,12 +739,12 @@ def verify(answer, by_id, web_ids=()):
         raw_quote = (citation.get("quote") or "").strip()
         if r["visual"]:
             quote = ""
-        elif raw_quote and normalized(raw_quote) in normalized(r["text"]):
+        elif _contains_quote(normalized(r["text"]), normalized(raw_quote)):
             quote = raw_quote
-        elif not raw_quote or _loose_norm(raw_quote) in _loose_norm(r["text"]):
+        elif not raw_quote or _contains_quote(_loose_norm(r["text"]), _loose_norm(raw_quote)):
             quote = r["text"]
         else:
-            quote = r["text"]
+            raise ValueError("Il testo citato non corrisponde al passaggio originale.")
         if cid not in marks:
             sources.append(public(r, quote))
             marks[cid] = len(sources)

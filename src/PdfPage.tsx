@@ -55,6 +55,7 @@ export default function PdfPage({
   useEffect(() => {
     let active = true;
     let render: RenderTask | undefined;
+    setIssue("");
     setRendered(false);
     if (pdf && canvas.current) {
       const el = canvas.current;

@@ -1,5 +1,6 @@
 import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -85,6 +86,25 @@ _WORKER_THREAD: threading.Thread | None = None
 _INDEX_EVENT = threading.Condition()
 _FOLDER_RUN_LOCKS: dict[tuple[int, str], threading.Lock] = {}
 _FOLDER_LOCKS_GUARD = threading.Lock()
+# Avanzamento vivo dell'indicizzazione: serve solo all'interfaccia, quindi resta in memoria.
+_PROGRESS: dict[int, tuple[int, int]] = {}
+_PROGRESS_GUARD = threading.Lock()
+
+
+def _set_progress(folder_id: int, done: int, total: int):
+    with _PROGRESS_GUARD:
+        _PROGRESS[folder_id] = (done, total)
+
+
+def _clear_progress(folder_id: int):
+    with _PROGRESS_GUARD:
+        _PROGRESS.pop(folder_id, None)
+
+
+def index_progress(folder_id: int) -> tuple[int, int] | None:
+    """File già esaminati e totale da esaminare, finché l'indicizzazione è in corso."""
+    with _PROGRESS_GUARD:
+        return _PROGRESS.get(folder_id)
 
 
 def _folder_lock(folder_id: int, d_str: str) -> threading.Lock:
@@ -153,12 +173,29 @@ def stop_folder_index(folder_id: int, wait_seconds: float = 5.0):
             _INDEX_EVENT.wait(timeout=0.1)
 
 
+def stop_all_indexing(wait_seconds: float = 5.0):
+    target_dir = str(data_dir())
+    deadline = time.monotonic() + wait_seconds
+    with _INDEX_EVENT:
+        for task in list(_QUEUED_FOLDERS) + list(_ACTIVE_FOLDERS):
+            if task[1] == target_dir:
+                _CANCELLED_FOLDERS.add(task)
+                _QUEUED_FOLDERS.discard(task)
+        while any(task[1] == target_dir for task in _ACTIVE_FOLDERS) and time.monotonic() < deadline:
+            _INDEX_EVENT.wait(timeout=0.1)
+
+
 def schedule_pending_folders():
     try:
         with db() as con:
             pending = rows(
                 con,
-                "SELECT id FROM matter_folders WHERE enabled=1 AND index_status IN ('idle', 'indexing', 'error')",
+                """SELECT id FROM matter_folders WHERE enabled=1 AND (
+                       index_status IN ('idle', 'indexing', 'error') OR
+                       (index_status='ready' AND EXISTS (
+                           SELECT 1 FROM retrieval_docs WHERE folder_id=matter_folders.id AND digest=''
+                       ))
+                   )""",
             )
     except Exception:
         return
@@ -218,9 +255,9 @@ def _pack_virtual_pages(blocks: list[str], prefix: str = "Sezione") -> list[tupl
     return pages
 
 
-def _extract_for_index(path: Path, ext: str) -> tuple[list[tuple[int, str, str, int]], list[dict]]:
+def _extract_for_index(raw: bytes, ext: str) -> tuple[list[tuple[int, str, str, int]], list[dict]]:
     if ext == ".pdf":
-        with fitz.open(path) as pdf:
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
             if pdf.needs_pass or not len(pdf):
                 raise ValueError("Il PDF è vuoto o protetto da password.")
             raw_toc = pdf.get_toc(simple=True) or []
@@ -253,11 +290,10 @@ def _extract_for_index(path: Path, ext: str) -> tuple[list[tuple[int, str, str, 
             return pages, outline[:250]
 
     if ext in (".jpg", ".jpeg", ".png"):
-        with Image.open(path) as img:
+        with Image.open(io.BytesIO(raw)) as img:
             img.verify()
         return [(1, "Immagine", "", 1)], []
 
-    raw = path.read_bytes()
     stream = io.BytesIO(raw)
     if ext == ".xlsx":
         with zipfile.ZipFile(stream) as z:
@@ -388,7 +424,7 @@ def _scan_folder_files(root: Path, recursive: bool) -> list[tuple[str, Path, str
                     continue
                 rel = str(p.relative_to(root)).replace("\\", "/")
                 found.append((rel, p, MIME[ext], st.st_size, st.st_mtime))
-                if len(found) >= MAX_INDEX_FILES:
+                if len(found) > MAX_INDEX_FILES:
                     return found
     else:
         for p in sorted(root.iterdir(), key=lambda x: x.name.lower()):
@@ -402,7 +438,7 @@ def _scan_folder_files(root: Path, recursive: bool) -> list[tuple[str, Path, str
             except OSError:
                 continue
             found.append((p.name, p, MIME[ext], st.st_size, st.st_mtime))
-            if len(found) >= MAX_INDEX_FILES:
+            if len(found) > MAX_INDEX_FILES:
                 return found
     return found
 
@@ -420,7 +456,10 @@ def index_folder(folder_id: int, expected_dir: str | None = None) -> dict:
     if _aborted(folder_id, expected_dir):
         return {"indexedFiles": 0, "indexedPages": 0, "status": "cancelled"}
     with _folder_lock(folder_id, d_str):
-        return _index_folder_locked(folder_id, expected_dir)
+        try:
+            return _index_folder_locked(folder_id, expected_dir)
+        finally:
+            _clear_progress(folder_id)
 
 
 def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dict:
@@ -464,6 +503,9 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
             )
         return {"indexedFiles": 0, "indexedPages": 0, "status": "error", "error": msg}
 
+    limited = len(disk_files) > MAX_INDEX_FILES
+    detected = max(len(disk_files), folder["file_count"]) if limited else len(disk_files)
+    disk_files = disk_files[:MAX_INDEX_FILES]
     disk_by_rel = {item[0]: item for item in disk_files}
     removed_ids = [doc["id"] for rel, doc in existing.items() if rel not in disk_by_rel]
     if removed_ids:
@@ -478,23 +520,29 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
             con.execute(f"DELETE FROM retrieval_docs WHERE id IN ({marks})", removed_ids)
 
     now = _now_iso()
-    for rel, path, mime, size, mtime in disk_files:
+    pending = len(disk_files)
+    _set_progress(folder_id, 0, pending)
+    for position, (rel, path, mime, size, mtime) in enumerate(disk_files):
+        _set_progress(folder_id, position, pending)
         if _aborted(folder_id, expected_dir):
             return {"indexedFiles": 0, "indexedPages": 0, "status": "cancelled"}
         prev = existing.get(rel)
-        if prev and prev["size"] == size and abs(prev["mtime"] - mtime) < 1e-3 and not prev["error"]:
-            continue
         ext = path.suffix.lower()
         doc_error = ""
+        digest = ""
         pages_data: list[tuple[int, str, str, int]] = []
         outline: list[dict] = []
         if size <= 0 or size > MAX_INDEX_FILE_BYTES:
             doc_error = "File vuoto o oltre il limite di 100 MB per l'indicizzazione."
         else:
             try:
-                pages_data, outline = _extract_for_index(path, ext)
+                raw = read_index_file(path)
+                digest = hashlib.sha256(raw).hexdigest()
+                if prev and digest == prev["digest"] and not prev["error"]:
+                    continue
+                pages_data, outline = _extract_for_index(raw, ext)
             except Exception as e:
-                doc_error = str(e)[:300]
+                doc_error = str(e)[:300] or "Formato illeggibile."
 
         visual_count = sum(1 for _, _, _, v in pages_data if v)
         with db() as con:
@@ -515,7 +563,7 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
                 con.execute(
                     """UPDATE retrieval_docs
                        SET abs_path=?, name=?, mime=?, size=?, mtime=?, pages=?, visual_pages=?,
-                           outline=?, indexed_at=?, error=?
+                           outline=?, indexed_at=?, error=?, digest=?
                        WHERE id=?""",
                     (
                         str(path),
@@ -528,6 +576,7 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
                         dump(outline),
                         now,
                         doc_error,
+                        digest,
                         target_id,
                     ),
                 )
@@ -536,8 +585,8 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
                 did = con.execute(
                     """INSERT INTO retrieval_docs(
                            folder_id, matter, rel_path, abs_path, name, mime, size, mtime,
-                           pages, visual_pages, outline, indexed_at, error
-                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           pages, visual_pages, outline, indexed_at, error, digest
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         folder_id,
                         folder["matter"],
@@ -552,6 +601,7 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
                         dump(outline),
                         now,
                         doc_error,
+                        digest,
                     ),
                 ).lastrowid
             for pg_num, label, txt, vis in pages_data:
@@ -565,25 +615,32 @@ def _index_folder_locked(folder_id: int, expected_dir: str | None = None) -> dic
                         (pid, f"{path.name} {rel}", txt),
                     )
 
+    _set_progress(folder_id, pending, pending)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         if not con.execute("SELECT 1 FROM matter_folders WHERE id=?", (folder_id,)).fetchone():
             return {"indexedFiles": 0, "indexedPages": 0, "status": "deleted"}
         stats = con.execute(
-            "SELECT COUNT(*) AS files, COALESCE(SUM(pages), 0) AS pages FROM retrieval_docs WHERE folder_id=?",
+            "SELECT COUNT(*) AS files, COALESCE(SUM(pages), 0) AS pages FROM retrieval_docs WHERE folder_id=? AND error=''",
             (folder_id,),
         ).fetchone()
+        failures = rows(con, "SELECT rel_path, error FROM retrieval_docs WHERE folder_id=? AND error<>'' ORDER BY rel_path", (folder_id,))
+        status = "partial" if failures or limited else "ready"
+        issues = [f"{r['rel_path']} · {r['error']}" for r in failures]
+        if limited:
+            issues.append(f"Raggiunto il limite di {MAX_INDEX_FILES} file. Collega sottocartelle più piccole.")
+        detail = "\n".join(issues)
         con.execute(
             """UPDATE matter_folders
                SET indexed_files=?, indexed_pages=?, file_count=?, last_sync=?,
-                   index_status='ready', index_error=''
+                   index_status=?, index_error=?
                WHERE id=?""",
-            (stats["files"], stats["pages"], len(disk_files), now, folder_id),
+            (stats["files"], stats["pages"], detected, now, status, detail, folder_id),
         )
     return {
         "indexedFiles": stats["files"],
         "indexedPages": stats["pages"],
-        "status": "ready",
+        "status": status,
     }
 
 
@@ -785,15 +842,27 @@ def tool_search_text(
     }
 
 
-def _render_visual_page(abs_path: str, mime: str, page: int) -> tuple[str, str] | None:
-    p = Path(abs_path)
-    if not p.exists():
-        return None
+def read_index_file(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_INDEX_FILE_BYTES + 1)
+    if len(raw) > MAX_INDEX_FILE_BYTES:
+        raise ValueError("Il file supera il limite di 100 MB.")
+    return raw
+
+
+def _render_visual_page(raw: bytes, mime: str, page: int) -> tuple[str, str] | None:
     try:
         if mime.startswith("image/"):
-            return mime, base64.b64encode(p.read_bytes()).decode("ascii")
+            with Image.open(io.BytesIO(raw)) as img:
+                if max(img.size) > 1600 or len(raw) > 1_500_000:
+                    resized = img.convert("RGB")
+                    resized.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    resized.save(buf, format="JPEG", quality=82, optimize=True)
+                    return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+            return mime, base64.b64encode(raw).decode("ascii")
         if mime == "application/pdf":
-            with fitz.open(p) as pdf:
+            with fitz.open(stream=raw, filetype="pdf") as pdf:
                 if page < 1 or page > len(pdf):
                     return None
                 item = pdf[page - 1]
@@ -809,7 +878,7 @@ def tool_read_pages(
     con, matter_id: int, doc_id: int, start_page: int, end_page: int | None = None
 ) -> tuple[dict, list[dict], list[dict]]:
     doc = con.execute(
-        """SELECT d.id, d.name, d.rel_path, d.abs_path, d.mime, d.pages, f.label AS folder_label
+        """SELECT d.id, d.name, d.rel_path, d.abs_path, d.mime, d.pages, d.digest, f.label AS folder_label
            FROM retrieval_docs d
            JOIN matter_folders f ON f.id = d.folder_id
            WHERE d.id=? AND d.matter=? AND f.enabled=1""",
@@ -824,11 +893,22 @@ def tool_read_pages(
 
     pg_rows = rows(
         con,
-        "SELECT id, page, label, text, visual FROM retrieval_pages WHERE doc_id=? AND page BETWEEN ? AND ? ORDER BY page",
-        (doc_id, s_pg, e_pg),
+        """SELECT p.id, p.page, p.label, p.text, p.visual
+           FROM retrieval_pages p JOIN retrieval_docs d ON d.id=p.doc_id
+           WHERE p.doc_id=? AND d.digest=? AND p.page BETWEEN ? AND ?
+           ORDER BY p.page""",
+        (doc_id, doc["digest"], s_pg, e_pg),
     )
 
     obs_pages = []
+    visual_raw = None
+    if any(r["visual"] for r in pg_rows):
+        try:
+            visual_raw = read_index_file(Path(doc["abs_path"]))
+        except (OSError, ValueError):
+            pass
+        if not visual_raw or hashlib.sha256(visual_raw).hexdigest() != doc["digest"]:
+            return {"error": "Il file è cambiato o non è disponibile. Aggiorna l’indice della cartella."}, [], []
     chunks: list[dict] = []
     media_items: list[dict] = []
     for r in pg_rows:
@@ -848,6 +928,7 @@ def tool_read_pages(
                 "id": chunk_id,
                 "doc": -doc["id"],
                 "retrieval_doc_id": doc["id"],
+                "digest": doc["digest"],
                 "page": r["page"],
                 "label": r["label"],
                 "name": doc["name"],
@@ -859,7 +940,7 @@ def tool_read_pages(
             }
         )
         if r["visual"]:
-            rendered = _render_visual_page(doc["abs_path"], doc["mime"], r["page"])
+            rendered = _render_visual_page(visual_raw, doc["mime"], r["page"])
             if rendered:
                 media_items.append(
                     {
@@ -912,11 +993,13 @@ def _run_offline_retrieval(con, matter_id: int, question: str) -> dict:
             continue
         seen_ranges.add((did, pg))
         _, chunks, media = tool_read_pages(con, matter_id, did, pg, pg + 1)
+        added_ids: set[int] = set()
         for ch in chunks:
-            if len(passages_by_id) < MAX_COLLECTED_PAGES:
+            if ch["id"] in passages_by_id or len(passages_by_id) < MAX_COLLECTED_PAGES:
                 passages_by_id[ch["id"]] = ch
+                added_ids.add(ch["id"])
         for m in media:
-            if len(visual_media) < MAX_VISUAL_PAGES:
+            if m["chunk_id"] in added_ids and len(visual_media) < MAX_VISUAL_PAGES:
                 visual_media.append(m)
         plan_steps.append(
             {
@@ -1060,11 +1143,13 @@ def run_agentic_retrieval(
                 sp = int(call.get("start_page") or 1)
                 ep = int(call.get("end_page") or sp)
                 obs, chunks, media = tool_read_pages(con, matter_id, did, sp, ep)
+                added_ids: set[int] = set()
                 for ch in chunks:
-                    if len(passages_by_id) < MAX_COLLECTED_PAGES:
+                    if ch["id"] in passages_by_id or len(passages_by_id) < MAX_COLLECTED_PAGES:
                         passages_by_id[ch["id"]] = ch
+                        added_ids.add(ch["id"])
                 for m in media:
-                    if len(visual_media) < MAX_VISUAL_PAGES:
+                    if m["chunk_id"] in added_ids and len(visual_media) < MAX_VISUAL_PAGES:
                         visual_media.append(m)
                 plan_steps.append(
                     {

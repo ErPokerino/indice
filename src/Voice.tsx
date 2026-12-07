@@ -60,8 +60,15 @@ export function VoicePanel({ sessionId, online, saved, configure, close }: {
       call.current = null;
     };
   }, [sessionId, online, supported]);
-  const status = stage === "idle" ? (issue ? "Chiamata non attiva" : "Connessione in corso…") : stage === "connecting" ? "Connessione in corso…"
-    : speaking ? "Indice sta parlando" : muted ? "Microfono in pausa" : "Indice ti ascolta";
+  const status = !online
+    ? "Gemini non configurato"
+    : !supported
+      ? "Audio in diretta non supportato"
+      : stage === "idle"
+        ? (issue ? "Chiamata non attiva" : "Connessione in corso…")
+        : stage === "connecting"
+          ? "Connessione in corso…"
+          : speaking ? "Indice sta parlando" : muted ? "Microfono in pausa" : "Indice ti ascolta";
 
   return (
     <Modal title="Parla con Indice" className="voice-dialog"
@@ -80,14 +87,14 @@ export function VoicePanel({ sessionId, online, saved, configure, close }: {
         : "Gemini riceve l’audio in diretta. I turni trascritti restano nella chat."}</p>
       {issue && <p role="alert">{issue}</p>}
       <footer className="actions">
-        {!online ? <button className="primary" onClick={configure}>Configura Gemini</button> :
-          stage === "idle" ? (issue ? <button className="primary" disabled={!supported} onClick={start}>
+        {!online ? <button type="button" className="primary" onClick={configure}>Configura Gemini</button> :
+          stage === "idle" ? (issue ? <button type="button" className="primary" disabled={!supported} onClick={start}>
             <AudioLines size={16} />Riprova la chiamata</button> : null) :
           <>
-            {stage === "live" && <button className="outline" aria-pressed={muted} onClick={() => {
+            {stage === "live" && <button type="button" className="outline" aria-pressed={muted} onClick={() => {
               call.current?.mute(!muted); setMuted(!muted);
             }}>{muted ? <MicOff size={16} /> : <Mic size={16} />}{muted ? "Riattiva microfono" : "Silenzia microfono"}</button>}
-            <button className="danger-btn" onClick={close}><PhoneOff size={16} /> Termina</button>
+            <button type="button" className="danger-btn" onClick={close}><PhoneOff size={16} /> Termina</button>
           </>}
       </footer>
     </Modal>
@@ -105,24 +112,61 @@ export function useDictation(
 ) {
   const [state, setState] = useState<DictationState>("idle");
   const recorder = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const limitTimer = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const cancelled = useRef(false);
+  const insertRef = useRef(insert);
+  const onErrorRef = useRef(onError);
+  insertRef.current = insert;
+  onErrorRef.current = onError;
   const supported =
     typeof navigator.mediaDevices?.getUserMedia === "function" &&
     typeof window.MediaRecorder !== "undefined";
 
-  useEffect(() => stop, [sessionId]);
+  function clearLimitTimer() {
+    if (limitTimer.current !== null) {
+      window.clearTimeout(limitTimer.current);
+      limitTimer.current = null;
+    }
+  }
+
+  function cancel() {
+    cancelled.current = true;
+    clearLimitTimer();
+    abortRef.current?.abort();
+    abortRef.current = null;
+    const device = recorder.current;
+    if (device && device.state !== "inactive") {
+      try { device.stop(); } catch { /* already stopped */ }
+    }
+    recorder.current = null;
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    setState("idle");
+  }
+
+  useEffect(() => cancel, [sessionId]);
 
   function stop() {
+    clearLimitTimer();
     const device = recorder.current;
     if (device && device.state === "recording") device.stop();
   }
 
   async function start() {
     if (!sessionId || !supported || state !== "idle") return;
+    cancelled.current = false;
+    const targetSession = sessionId;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch {
-      onError("Consenti l’accesso al microfono per dettare il messaggio.");
+      if (!cancelled.current) onErrorRef.current("Consenti l’accesso al microfono per dettare il messaggio.");
+      return;
+    }
+    if (cancelled.current) {
+      stream.getTracks().forEach((track) => track.stop());
       return;
     }
     const type = ["audio/webm", "audio/ogg", "audio/mp4"].find((candidate) =>
@@ -130,38 +174,61 @@ export function useDictation(
     );
     if (!type) {
       stream.getTracks().forEach((track) => track.stop());
-      onError("Questo browser non registra un formato audio supportato.");
+      onErrorRef.current("Questo browser non registra un formato audio supportato.");
       return;
     }
+    streamRef.current = stream;
     const chunks: Blob[] = [];
     const device = new MediaRecorder(stream, { mimeType: type });
     recorder.current = device;
     device.ondataavailable = (event) => {
       if (event.data.size) chunks.push(event.data);
     };
-    device.onstop = () => {
+    device.onerror = () => {
+      clearLimitTimer();
       stream.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
       recorder.current = null;
+      setState("idle");
+      if (!cancelled.current) onErrorRef.current("Errore durante la registrazione vocale.");
+    };
+    device.onstop = () => {
+      clearLimitTimer();
+      stream.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      recorder.current = null;
+      if (cancelled.current) {
+        setState("idle");
+        return;
+      }
       const audio = new Blob(chunks, { type });
       if (!audio.size) {
         setState("idle");
-        onError("Registrazione troppo breve. Riprova e parla per qualche secondo.");
+        onErrorRef.current("Registrazione troppo breve. Riprova e parla per qualche secondo.");
         return;
       }
       setState("sending");
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
       const payload = new FormData();
       payload.set("audio", audio, "dettatura");
-      api<{ text: string }>(`/sessions/${sessionId}/transcribe`, "POST", payload)
+      api<{ text: string }>(`/sessions/${targetSession}/transcribe`, "POST", payload, ctrl.signal)
         .then((result) => {
-          if (result.text.trim()) insert(result.text.trim());
-          else onError("Non ho rilevato parole nella registrazione.");
+          if (cancelled.current) return;
+          if (result.text.trim()) insertRef.current(result.text.trim());
+          else onErrorRef.current("Non ho rilevato parole nella registrazione.");
         })
-        .catch((e) => onError(err(e)))
-        .finally(() => setState("idle"));
+        .catch((e) => {
+          if (!ctrl.signal.aborted && !cancelled.current) onErrorRef.current(err(e));
+        })
+        .finally(() => {
+          if (abortRef.current === ctrl) abortRef.current = null;
+          setState("idle");
+        });
     };
     device.start();
     setState("recording");
-    window.setTimeout(() => {
+    limitTimer.current = window.setTimeout(() => {
       if (recorder.current === device) stop();
     }, DICTATION_LIMIT_MS);
   }

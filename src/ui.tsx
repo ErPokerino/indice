@@ -121,7 +121,7 @@ export function Modal({
                 {description && <Dialog.Description className="modal-description">{description}</Dialog.Description>}
               </div>
               <Dialog.Close asChild>
-                <button className="icon-btn" aria-label="Chiudi">
+                <button type="button" className="icon-btn" aria-label="Chiudi">
                   <X size={19} />
                 </button>
               </Dialog.Close>
@@ -158,7 +158,7 @@ export function ConfirmModal({
         <p>{message}</p>
       </div>
       <footer className="actions">
-        <button type="button" className="outline" disabled={busy} onClick={onCancel}>
+        <button type="button" className="outline" data-dialog-focus disabled={busy} onClick={onCancel}>
           Annulla
         </button>
         <button type="button" className="danger-btn" disabled={busy} onClick={onConfirm}>
@@ -166,6 +166,34 @@ export function ConfirmModal({
         </button>
       </footer>
     </Modal>
+  );
+}
+
+/**
+ * Barra di avanzamento riutilizzabile: `ratio` null significa lavoro in corso
+ * di cui non si conosce ancora la durata (barra indeterminata).
+ */
+export function ProgressTrack({
+  ratio,
+  label,
+  className = "",
+}: {
+  ratio: number | null;
+  label: string;
+  className?: string;
+}) {
+  const pct = ratio === null ? 0 : Math.round(ratio * 100);
+  return (
+    <span
+      className={`progress-track${ratio === null ? " indeterminate" : ""} ${className}`.trim()}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      {...(ratio === null ? {} : { "aria-valuenow": pct, "aria-valuetext": `${pct}%` })}
+    >
+      <span style={ratio === null ? undefined : { width: Math.max(2, pct) + "%" }} />
+    </span>
   );
 }
 

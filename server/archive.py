@@ -91,7 +91,7 @@ def archive_copy(con, matter, destination, document):
         supported_count, _, _ = count_folder_files(root, recursive)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         con.execute(
-            "UPDATE matter_folders SET file_count=?, last_sync=? WHERE id=?",
+            "UPDATE matter_folders SET file_count=?, last_sync=?, index_status='idle' WHERE id=?",
             (supported_count, now, fid),
         )
         yield dict(

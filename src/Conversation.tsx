@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { isValidElement, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowUpRight, Check, Copy, Cpu, FileCheck2, FileText, Globe2, ListTree, Square, Volume2 } from "lucide-react";
 import { ChartCard, CompiledDocumentCard, RichTable } from "./DataViews";
 import { type ChartData, type Source, type StreamPhase, type Turn } from "./types";
+import type { DraftValue } from "./DocumentWorkspace";
 
 function parseChartCodeBlock(raw: string): ChartData | null {
   try {
@@ -35,7 +36,6 @@ const STRATEGY_LABEL: Record<string, string> = {
   document_summary: "Sintesi",
   full_document: "Documento intero",
   web_search: "Ricerca web",
-  retrieval_tobe: "Retrieval (TO-BE)",
 };
 
 export function strategyLabel(strategy: string) {
@@ -102,6 +102,7 @@ export function Conversation({
   onRefineDocument,
   onOpenDocument,
   documentDocked,
+  liveDraft,
   onPlay,
   playing = false,
 }: {
@@ -112,10 +113,15 @@ export function Conversation({
   onRefineDocument?: (turn: Turn) => void;
   onOpenDocument?: (turn: Turn) => void;
   documentDocked?: boolean;
+  liveDraft?: DraftValue;
   onPlay?: (turn: Turn) => void;
   playing?: boolean;
 }) {
   const [copyStatus, setCopyStatus] = useState<"ready" | "copied" | "failed">("ready");
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
   const webSources = turn.webSources ?? [];
   const markdown = turn.text.replace(/\[(Web )?(\d+)\](?!\()/g, (raw, web, n) =>
     web
@@ -137,7 +143,8 @@ export function Conversation({
     } catch {
       setCopyStatus("failed");
     }
-    setTimeout(() => setCopyStatus("ready"), 1900);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyStatus("ready"), 1900);
   }
 
   return (
@@ -174,24 +181,23 @@ export function Conversation({
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
+              h1: ({ children }) => <h2>{children}</h2>,
               img: ({ alt }) => <span>{alt}</span>,
               table: ({ children }) => (
                 <div className="table-scroll">
                   <table>{children}</table>
                 </div>
               ),
-              code: ({ className, children, ...props }) => {
-                const lang = className || "";
-                const content = String(children ?? "").trim();
-                if (lang.includes("language-chart")) {
-                  const parsed = parseChartCodeBlock(content);
-                  if (parsed) return <ChartCard chart={parsed} />;
+              pre: ({ children, ...props }) => {
+                const child = Array.isArray(children) ? children[0] : children;
+                if (isValidElement<{ className?: string; children?: unknown }>(child)) {
+                  const lang = child.props.className || "";
+                  if (lang.includes("language-chart")) {
+                    const parsed = parseChartCodeBlock(String(child.props.children ?? "").trim());
+                    if (parsed) return <ChartCard chart={parsed} />;
+                  }
                 }
-                return (
-                  <code className={className} {...props}>
-                    {children}
-                  </code>
-                );
+                return <pre {...props}>{children}</pre>;
               },
               a: ({ href, children }) => {
                 const web = href?.match(/^#web-(\d+)$/);
@@ -201,10 +207,18 @@ export function Conversation({
                 }
                 const n = href?.match(/^#fonte-(\d+)$/);
                 const s = n && turn.sources[Number(n[1]) - 1];
+                const isActive = Boolean(
+                  s &&
+                    activeSource &&
+                    activeSource.doc === s.doc &&
+                    activeSource.id === s.id &&
+                    activeSource.page === s.page,
+                );
                 return s ? (
                   <sup>
                     <button
                       type="button"
+                      className={isActive ? "active-inline-cite" : undefined}
                       onClick={() => onSource(s)}
                       aria-label={"Fonte " + n[1] + ", " + s.name}
                     >
@@ -224,6 +238,7 @@ export function Conversation({
         {turn.document && (
           <CompiledDocumentCard
             doc={turn.document}
+            liveDraft={liveDraft}
             onOpen={onOpenDocument ? () => onOpenDocument(turn) : undefined}
             onRefine={onRefineDocument && !documentDocked ? () => onRefineDocument(turn) : undefined}
             compact={documentDocked}
@@ -231,7 +246,7 @@ export function Conversation({
         )}
 
         {turn.tables?.map((t, idx) => (
-          <RichTable key={idx} table={t} sources={turn.sources} onSource={onSource} />
+          <RichTable key={idx} table={t} sources={turn.sources} webSources={webSources} onSource={onSource} />
         ))}
 
         {turn.charts?.map((c, idx) => (

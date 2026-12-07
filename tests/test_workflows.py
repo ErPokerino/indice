@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from PIL import Image
 
-from server import assistant, gemini, orchestrator, retrieval, web_search
+from server import assistant, gemini, orchestrator, pdf_filler, retrieval, web_search
 from server.app import Draft, Send, app
 from server.demo import _cleanup_mismatched_tavily_key
 from server.store import db, normalize_config
@@ -115,6 +115,95 @@ class Workflows(unittest.TestCase):
             saved = self.req("patch", path, json=body)
             self.assertTrue((Path(external) / "Revisione.docx").is_file())
             self.assertEqual(saved["turns"][-1]["document"]["content"], "Altra versione")
+
+    def test_literal_citations_reject_changed_quantities(self):
+        passage = dict(id=1, doc=1, page=1, name="Contratto", label="p. 1",
+                       text="Il preavviso è di 130 giorni.", rects="[]", visual=0)
+        for quote in ("Il preavviso è di 90 giorni.", "30 giorni"):
+            with self.subTest(quote=quote), self.assertRaises(ValueError):
+                assistant.verify({"text": quote + " [s1]", "citations": [{"id": 1, "quote": quote}]}, {1: passage})
+
+    def test_web_fallback_requires_confirmed_query_and_respects_chat_tools(self):
+        self.req("put", "/config/web-search-key", json={"apiKey": "tvly-test"})
+        question = "Cerca sul web la regola per Cliente Prova, pratica TEST-42."
+        query = "regola pubblica"
+        with patch.object(web_search, "search_many", return_value=([], [{"query": query, "hits": 0}], [])) as search:
+            request = self.draft(question)
+            path = f"/api/sessions/{self.session}/send"
+            denied = self.client.post(path, json=request)
+            self.assertEqual(denied.status_code, 409)
+            self.assertEqual(denied.json()["detail"]["code"], "review_web_query")
+            search.assert_not_called()
+            self.assertEqual(self.session_data()["turns"], [])
+            approved = self.client.post(path, json={**request, "reviewed_web_query": query})
+            self.assertEqual(approved.status_code, 200, approved.text[:300])
+            self.assertEqual(search.call_args.args[0], [query])
+            self.assertEqual(approved.json()["turns"][-1]["webQueries"], [query])
+            self.change(disabled_tools=["web"])
+            search.reset_mock()
+            self.send(question, reviewed_web_query=query)
+            search.assert_not_called()
+            self.change(level="high")
+            self.assertEqual(self.session_data()["disabledTools"], ["web"])
+            other = self.req("post", "/matters/1/sessions", json={"name": "Seconda"})["id"]
+            self.assertEqual(self.req("get", f"/sessions/{other}")["disabledTools"], [])
+            self.assertIn("web", self.req("get", "/studio")["settings"]["tools"])
+
+    def test_saved_draft_controls_original_pdf_values(self):
+        raw_form = pymupdf.open()
+        page = raw_form.new_page()
+        widget = pymupdf.Widget()
+        widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        widget.field_name = "Destinatario"
+        widget.rect = pymupdf.Rect(20, 40, 300, 70)
+        page.add_widget(widget)
+        raw = raw_form.tobytes()
+        raw_form.close()
+        old_fields = [{"field": "Destinatario", "value": "Alfa"}]
+        for value in ("Beta", "[DA COMPLETARE: Destinatario]", ""):
+            with self.subTest(value=value):
+                result, _ = pdf_filler.fill_original_pdf(raw, "Nota", "- **Destinatario:** " + value, old_fields)
+                with pymupdf.open(stream=result, filetype="pdf") as out:
+                    self.assertEqual(next(out[0].widgets()).field_value or "", "Beta" if value == "Beta" else "")
+        turn = self.send("Prepara la nota", template=1, field_values={"Oggetto della richiesta": "Alfa"})
+        self.assertTrue(turn["document"]["compiledFields"])
+        saved = self.req("patch", f"/sessions/{self.session}/turns/{turn['id']}/document", json={
+            "title": "Nota", "content": "Testo rivisto con il campo eliminato.", "revision": self.session_data()["revision"],
+        })
+        self.assertEqual(saved["turns"][-1]["document"]["compiledFields"], [])
+
+    def test_retrieval_citations_and_partial_index_after_file_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Clausola.txt"
+            path.write_bytes(b"Preavviso contrattuale di 30 giorni.")
+            invalid = Path(folder) / "Illeggibile.pdf"
+            invalid.write_bytes(b"file non leggibile")
+            copied = self.upload(path.name, path.read_bytes(), attach=False)["doc"]
+            fid = self.req("post", "/matters/1/folders", json={"path": folder})["folder"]["id"]
+            retrieval.ensure_matter_indexed(1)
+            indexed = self.session_data()["folders"][0]
+            self.assertEqual((indexed["indexStatus"], indexed["indexedFiles"], indexed["fileCount"]), ("partial", 1, 2))
+            self.assertIn(invalid.name, indexed["indexError"])
+            self.change(selected=[])
+            turn = self.send("Cerca nelle cartelle il preavviso contrattuale")
+            source = next(s for s in turn["sources"] if s.get("retrievalDocId"))
+            self.assertEqual(source["copyDocId"], copied)
+            base = f"/api/retrieval-docs/{source['retrievalDocId']}"
+            params = {"digest": source["digest"]}
+            self.assertTrue(self.client.get(base + "/version", params=params).json()["matches"])
+            self.assertEqual(self.client.get(base + "/original", params=params).content, path.read_bytes())
+            path.write_bytes(b"Il contratto ora impone un preavviso di 60 giorni.")
+            self.assertFalse(self.client.get(base + "/version", params=params).json()["matches"])
+            self.assertEqual(self.client.get(base + "/original", params=params).status_code, 409)
+            invalid.unlink()
+            self.req("post", f"/matters/1/folders/{fid}/sync")
+            retrieval.ensure_matter_indexed(1)
+            self.assertEqual(self.session_data()["folders"][0]["indexStatus"], "ready")
+            self.assertEqual(self.client.get(base + "/passages", params=params).status_code, 409)
+            self.req("delete", f"/matters/1/folders/{fid}")
+            historical = self.session_data()["turns"][-1]["sources"][0]
+            self.assertIn("30 giorni", historical["quote"])
+            self.assertEqual(historical["copyDocId"], copied)
 
     def test_voice_live_relays_audio_tools_and_persists_transcript(self):
         class Upstream:
@@ -1010,6 +1099,21 @@ class Workflows(unittest.TestCase):
             self.assertFalse(updated_folder["enabled"])
             self.req("put", f"/matters/1/folders/{fid}", json={"enabled": True})
 
+            # La pausa ferma l'indicizzazione e la riporta "da fare": alla riattivazione riparte
+            retrieval.ensure_matter_indexed(1)
+            with db() as con:
+                con.execute(
+                    "UPDATE matter_folders SET index_status='indexing' WHERE id=?", (fid,)
+                )
+            paused = self.req("put", f"/matters/1/folders/{fid}", json={"enabled": False})
+            self.assertEqual(paused["indexStatus"], "idle")
+            self.assertIsNone(paused["indexProgress"])
+            self.req("put", f"/matters/1/folders/{fid}", json={"enabled": True})
+            retrieval.ensure_matter_indexed(1)
+            self.assertEqual(
+                self.req("get", "/matters/1/folders")[0]["indexStatus"], "ready"
+            )
+
             # Add/remove file on disk and re-sync updates counts
             retrieval.ensure_matter_indexed(1)
             (root / "Nota_Verbale.txt").unlink()
@@ -1724,6 +1828,115 @@ class Workflows(unittest.TestCase):
             self.assertTrue(hits_body["hits"])
             self.assertTrue(hits_att["hits"])
             self.assertTrue(any("Bluefin supply agreement" in o["title"] for o in outline["outline"]))
+
+    def test_removed_cited_doc_remains_in_detached_docs(self):
+        demo_session = self.req("get", "/sessions/1")
+        cited_ids = {s["doc"] for t in demo_session["turns"] for s in t.get("sources", [])}
+        self.assertIn(1, cited_ids)
+        self.assertIn(1, demo_session["selected"])
+        updated = self.req(
+            "put",
+            "/sessions/1",
+            json={
+                "model": demo_session["model"],
+                "level": demo_session["level"],
+                "selected": [d for d in demo_session["selected"] if d != 1],
+                "revision": demo_session["revision"],
+            },
+        )
+        self.assertNotIn(1, updated["selected"])
+        self.assertIn(1, [d["id"] for d in updated["detachedDocs"]])
+        self.assertIn(1, [d["id"] for d in updated["docs"]])
+
+    def test_archive_and_reenable_folder_trigger_retrieval_indexing(self):
+        turn = self.send("Prepara una nota sul preavviso", template=1)
+        path = f"/sessions/{self.session}/turns/{turn['id']}/document"
+        body = {
+            "title": "Nota archiviata",
+            "content": "Clausola risolutiva per protocollo Iris77.",
+            "revision": self.session_data()["revision"],
+            "archive": {"filename": "Nota Iris", "new_folder": "Pareri", "request": uuid4().hex},
+        }
+        with patch.object(retrieval, "schedule_folder_index", wraps=retrieval.schedule_folder_index) as sched:
+            saved = self.req("patch", path, json=body)
+            pareri = next(f for f in saved["folders"] if f["label"] == "Pareri")
+            self.assertGreaterEqual(sched.call_count, 1)
+            self.assertEqual(sched.call_args.args, (pareri["id"],))
+        retrieval.ensure_matter_indexed(1, wait_seconds=20.0)
+        with db() as con:
+            row = con.execute("SELECT index_status FROM matter_folders WHERE id=?", (pareri["id"],)).fetchone()
+            hits = retrieval.tool_search_text(con, 1, "Iris77")
+        self.assertEqual(row["index_status"], "ready")
+        self.assertTrue(any(h["name"] == "Nota Iris.docx" for h in hits["hits"]))
+
+        paused = self.req("put", f"/matters/1/folders/{pareri['id']}", json={"enabled": False})
+        self.assertFalse(paused["enabled"])
+        with db() as con:
+            con.execute("UPDATE matter_folders SET index_status='idle' WHERE id=?", (pareri["id"],))
+            con.commit()
+        with patch.object(retrieval, "schedule_folder_index", wraps=retrieval.schedule_folder_index) as sched:
+            resumed = self.req("put", f"/matters/1/folders/{pareri['id']}", json={"enabled": True})
+            self.assertTrue(resumed["enabled"])
+            sched.assert_called_once_with(pareri["id"])
+        retrieval.ensure_matter_indexed(1, wait_seconds=20.0)
+
+    def test_docx_export_deduplicates_h1_and_supports_code_fences(self):
+        from server import documents
+
+        raw = documents.export_markdown_to_docx(
+            "Titolo Test",
+            "# Titolo Test\n\nIntroduzione.\n\n```python\nx = 42\n```\n\n---\n\n- [x] Attività completata\n- [ ] Da verificare",
+        )
+        doc = Document(io.BytesIO(raw))
+        texts = [p.text for p in doc.paragraphs]
+        self.assertEqual(sum(1 for t in texts if t == "Titolo Test"), 1)
+        self.assertTrue(any("x = 42" in t for t in texts))
+        self.assertFalse(any("```" in t for t in texts))
+        self.assertNotIn("---", texts)
+        self.assertIn("☑ Attività completata", texts)
+        self.assertIn("☐ Da verificare", texts)
+
+    def test_retrieval_visual_media_respects_collected_pages_and_resizes_large_images(self):
+        import hashlib
+
+        buf = io.BytesIO()
+        Image.new("RGB", (2000, 2000), color="navy").save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+        rendered = retrieval._render_visual_page(img_bytes, "image/png", 1)
+        self.assertIsNotNone(rendered)
+        mime, b64 = rendered
+        self.assertEqual(mime, "image/jpeg")
+        with Image.open(io.BytesIO(base64.b64decode(b64))) as out_img:
+            self.assertLessEqual(max(out_img.size), 1600)
+
+        digest = hashlib.sha256(img_bytes).hexdigest()
+        with tempfile.TemporaryDirectory() as extra_dir:
+            img_path = Path(extra_dir) / "scan.png"
+            img_path.write_bytes(img_bytes)
+            with patch.object(retrieval, "schedule_folder_index"):
+                created = self.req("post", "/matters/1/folders", json={"path": extra_dir, "label": "Scansioni"})
+            fid = created["folder"]["id"]
+            with db() as con:
+                doc_id = con.execute(
+                    """INSERT INTO retrieval_docs(matter, folder_id, rel_path, abs_path, name, mime, size, mtime, digest, pages, visual_pages, outline)
+                       VALUES(1, ?, 'scan.png', ?, 'scan.png', 'image/png', 100, 1, ?, 2, 2, '[]')""",
+                    (fid, str(img_path), digest),
+                ).lastrowid
+                for pg in (1, 2):
+                    pg_id = con.execute(
+                        "INSERT INTO retrieval_pages(doc_id, page, label, text, visual) VALUES(?, ?, ?, ?, 1)",
+                        (doc_id, pg, f"p. {pg}", f"Contenuto tokenvisivo pagina {pg}"),
+                    ).lastrowid
+                    con.execute(
+                        "INSERT INTO retrieval_fts(rowid, title, text) VALUES(?, 'scan.png', ?)",
+                        (pg_id, f"Contenuto tokenvisivo pagina {pg}"),
+                    )
+                con.commit()
+                with patch.object(retrieval, "MAX_COLLECTED_PAGES", 1):
+                    res = retrieval._run_offline_retrieval(con, 1, "tokenvisivo")
+                passage_ids = {p["id"] for p in res["passages"]}
+                self.assertEqual(len(passage_ids), 1)
+                self.assertTrue(all(m["chunk_id"] in passage_ids for m in res["visual_media"]))
 
 
 if __name__ == "__main__":
