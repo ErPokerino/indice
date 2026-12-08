@@ -58,7 +58,7 @@ jobs:
         run: npx playwright install --with-deps chrome
 
       - name: Test Playwright
-        run: npx playwright test
+        run: npx playwright test --trace retain-on-failure
 
       - name: Esito Playwright
         if: failure()
