@@ -959,7 +959,10 @@ function App() {
           setPreview((current) => {
             if (!current) return current;
             if (event.event === "delta") return { ...current, text: current.text + event.value };
-            return { ...current, phase: event.value, text: event.value === "retrying" ? "" : current.text };
+            // Una nuova consultazione dell'archivio o una nuova verifica fanno ripartire la generazione:
+            // l'anteprima parziale non vale più e va azzerata.
+            const restarts = event.value === "retrying" || event.value === "retrieving";
+            return { ...current, phase: event.value, text: restarts ? "" : current.text };
           });
         },
         controller.signal,

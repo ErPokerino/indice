@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import date
 from functools import lru_cache
@@ -71,6 +72,33 @@ def interpret(
         ],
     }
     return gemini.generate(model, "low", body, PLAN_SCHEMA)
+
+
+MAX_RECENT_EXCHANGES = 3
+
+
+def recent_exchanges(history: list[dict], limit: int = MAX_RECENT_EXCHANGES) -> list[dict]:
+    """Gli ultimi scambi in forma compatta: sciolgono le domande ellittiche del sub-agente."""
+    out = []
+    for turn in history[-limit:] if history else []:
+        try:
+            result = json.loads(turn["result"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        entry = {"domanda": " ".join(str(turn.get("request") or "").split())[:300]}
+        answer = " ".join(str(result.get("text") or "").split())
+        if answer:
+            entry["risposta"] = answer[:400]
+        cited = list(dict.fromkeys(
+            str(src["name"])
+            for src in (result.get("sources") or [])
+            if isinstance(src, dict) and src.get("name")
+        ))
+        if cited:
+            entry["documenti_citati"] = cited[:6]
+        if entry["domanda"]:
+            out.append(entry)
+    return out
 
 
 def _clean_queries(raw_queries) -> list[str]:
@@ -202,6 +230,7 @@ def execute_plan(
     selected: list[int],
     preview: bool = False,
     progress=None,
+    history: list[dict] | None = None,
 ) -> dict:
     """progress riceve la fase in corso, per mostrarla mentre la risposta si prepara."""
     retained = selected_rows(con, matter, selected)
@@ -246,6 +275,7 @@ def execute_plan(
             matter,
             plan["query"],
             plan["retrieval_reason"],
+            conversation=recent_exchanges(history),
         )
         retrieval_passages = ret_res["passages"]
         retrieval_catalog = ret_res.get("catalog")

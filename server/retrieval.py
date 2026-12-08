@@ -1102,7 +1102,11 @@ def _run_offline_retrieval(con, matter_id: int, question: str) -> dict:
 
 
 def run_agentic_retrieval(
-    con, matter_id: int, question: str, initial_reason: str = ""
+    con,
+    matter_id: int,
+    question: str,
+    initial_reason: str = "",
+    conversation: list[dict] | None = None,
 ) -> dict:
     ensure_matter_indexed(matter_id, wait_seconds=20.0)
     if not key("gemini"):
@@ -1132,22 +1136,22 @@ def run_agentic_retrieval(
         "poi chiama SEMPRE read_pages sulle 1-3 fasce di pagine più rilevanti prima di concludere.\n"
         "- Non inventare doc_id. Fermati (done=true) appena hai raccolto abbastanza materiale."
     )
+    if conversation:
+        scout_instructions += (
+            "\n- La richiesta può essere ellittica («e nella versione precedente?», «quella clausola»): "
+            "leggila alla luce di conversazione_precedente, che riporta gli ultimi scambi con i documenti "
+            "già citati, e cerca il soggetto completo invece delle parole letterali della domanda."
+        )
+    opening = {
+        "richiesta_utente": question,
+        "motivo_orchestratore": initial_reason,
+        "panoramica_libreria": library_snapshot,
+    }
+    if conversation:
+        opening["conversazione_precedente"] = conversation
 
     history_messages: list[dict] = [
-        {
-            "role": "user",
-            "parts": [
-                {
-                    "text": dump(
-                        {
-                            "richiesta_utente": question,
-                            "motivo_orchestratore": initial_reason,
-                            "panoramica_libreria": library_snapshot,
-                        }
-                    )
-                }
-            ],
-        }
+        {"role": "user", "parts": [{"text": dump(opening)}]}
     ]
 
     for step_idx in range(MAX_STEPS):
