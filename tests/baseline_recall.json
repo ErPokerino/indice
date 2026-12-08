@@ -1,0 +1,33 @@
+{
+  "totale": 18,
+  "risolte@1": 12,
+  "risolte@3": 13,
+  "per_classe": {
+    "letterale": "8/8",
+    "morfologia": "1/4",
+    "sinonimo": "1/3",
+    "numero": "3/3"
+  },
+  "trovate": [
+    "bilancio-letterale",
+    "canone-importo",
+    "deliberato-verbo",
+    "deposito-cauzionale",
+    "diffida-termine",
+    "foro-competente",
+    "mensilita-numero",
+    "penale-cifra",
+    "penale-importo",
+    "preavviso-recesso",
+    "quorum-delibera",
+    "risoluzione-articolo",
+    "uscita-anticipata"
+  ],
+  "mancate": [
+    "disdetta-forma",
+    "disdetta-nome",
+    "foro-sinonimo",
+    "inadempimento-sinonimo",
+    "recedere-verbo"
+  ]
+}

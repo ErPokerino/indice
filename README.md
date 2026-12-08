@@ -45,3 +45,22 @@ npm.cmd run build
 uv run --no-sync python -m unittest discover -s tests -v
 npx.cmd playwright test
 ```
+
+### Valutazione del retrieval
+
+Due strati, separati per costo.
+
+**Recall dell'indice** (`tests/test_recall.py`): interroga l'indice su un corpus sintetico di quattro documenti e misura quante domande arrivano alla pagina giusta, senza mai chiamare il modello. Sta nella suite qui sopra, quindi gira in CI a ogni pull request: fallisce se una domanda che prima trovava la pagina smette di trovarla, o se il totale scende. Il minimo garantito è in `tests/baseline_recall.json`, con il punteggio diviso per classe di domanda (letterale, morfologia, sinonimo, numero). Dopo un miglioramento la baseline si riscrive:
+
+```powershell
+$env:INDICE_AGGIORNA_BASELINE = "1"; uv run --no-sync python -m unittest tests.test_recall
+```
+
+**Qualità delle risposte** (`tests/eval_risposte.py`): pone le stesse domande al modello vero e controlla quale pagina viene citata. Costa, quindi non è un test e non gira mai in CI; si lancia a mano prima e dopo una modifica al prompt, allo schema o alla pipeline. Lavora in una cartella dati temporanea su una pratica creata per l'occasione: l'archivio in `.indice` non viene toccato.
+
+```powershell
+uv run --no-sync python -m tests.eval_risposte
+uv run --no-sync python -m tests.eval_risposte --completo
+```
+
+Ogni giro aggiunge una riga a `tests/storico_eval_risposte.jsonl`, così anche lanci sporadici formano una serie storica.
