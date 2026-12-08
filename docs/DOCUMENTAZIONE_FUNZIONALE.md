@@ -76,11 +76,15 @@ Il motore di **Retrieval agentico in modalità veloce** (`server/retrieval.py`) 
    - `get_outline(doc_id, query?)`: legge indice/capitoli o anteprima del documento per individuare le pagine rilevanti nei libri lunghi.
    - `search_text(query, doc_id?)`: esegue una ricerca full-text FTS5 su tutto l’archivio o su un singolo file e restituisce snippet con **numero di pagina esatto**.
    - `read_pages(doc_id, start_page, end_page?)`: legge solo le pagine mirate individuate dagli step precedenti (fino a 4 pagine per chiamata; per pagine scansionate prive di testo genera immagini visive per Gemini).
+   Oltre alla richiesta, il sub-agente riceve **gli ultimi tre scambi** della conversazione in forma compatta (domanda, sintesi della risposta e nomi dei documenti già citati), con l'istruzione di leggere le richieste ellittiche — *«e nella versione precedente?»*, *«quella clausola»* — alla luce di quel contesto e di cercare il soggetto reale invece delle parole letterali della domanda.
 3. **Passaggio nel Contesto e Citazioni:**
    Solo il catalogo e le **pagine effettivamente lette** entrano nel contesto del turno e vengono verificate come fonti citabili `[1]` (con apertura diretta del file originale su disco tramite `/api/retrieval-docs/{id}/original` senza popolare la scheda **Contesto**). L’utente può ispezionare ogni chiamata ai micro-tool aprendo **Dettagli**.
-4. **Evoluzioni in Roadmap:**
+4. **Richiesta di fonti dal modello che risponde (Attivo):**
+   Lo scout consegna il materiale prima che la generazione cominci, ma è il modello che risponde l'unico a ragionare sul merito e quindi l'unico a sapere quale pagina gli manca. Se le fonti del turno rimandano a un articolo, un allegato o una clausola che non sono stati raccolti, il modello compila il campo `sourceRequest` con una richiesta mirata al posto della risposta (per esempio *«articolo 14 sulla penale nel contratto di fornitura»*): Indice riesegue il sub-agente Retrieval su quella richiesta, unisce le nuove pagine alle fonti citabili del turno e rigenera la risposta. Il giro aggiuntivo è **uno per turno** ed è disponibile solo con Retrieval attivo e almeno una cartella collegata; se il sub-agente non trova altro, il modello risponde con le fonti che ha e dichiara ciò che resta senza riscontro. Le chiamate ai micro-tool del secondo giro si leggono in **Dettagli** insieme a quelle del primo.
+   Lo stesso vale quando la **verifica delle citazioni fallisce**: una citazione che non si riscontra può nascere da un passaggio che manca e non solo da disattenzione, quindi al richiamo a copiare i passaggi alla lettera si aggiunge — una volta per turno — il permesso di compilare `sourceRequest` invece di forzare un riferimento. I due giri di fonti e i due tentativi di verifica sono il tetto massimo: oltre, il turno si chiude con un errore leggibile e non viene salvato.
+5. **Evoluzioni in Roadmap:**
    - **OCR opzionale** per PDF scansionati privi di testo estraibile (per abilitare `search_text` e highlight rettangolari su pagina).
-   - **Modalità di ricerca approfondita** (multi-passo estesa su interi archivi quando l’utente sceglie analisi esaustiva anziché risposta rapida in chat).
+   - **Modalità di ricerca approfondita**: lo stesso loop agentico con budget più ampi, quando l’utente sceglie analisi esaustiva anziché risposta rapida in chat.
 
 ---
 

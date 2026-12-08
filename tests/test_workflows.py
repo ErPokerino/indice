@@ -2057,5 +2057,301 @@ class Workflows(unittest.TestCase):
                 self.assertTrue(all(m["chunk_id"] in passage_ids for m in res["visual_media"]))
 
 
+    def _contract_folder_with_the_penalty_on_page_two(self, raw_dir):
+        """Contratto in due pagine: il recesso sulla prima, la penale richiamata sulla seconda."""
+        doc = pymupdf.open()
+        for body in (
+            "Articolo 3 - Recesso\nIl recesso resta ammesso con preavviso di trenta giorni, "
+            "salva la penale di cui all'articolo 14.",
+            "Articolo 14 - Penale\nIn caso di recesso anticipato la penale ammonta a euro cinquemila.",
+        ):
+            page = doc.new_page()
+            page.insert_text((40, 60), body)
+        Path(raw_dir, "Contratto_Fornitura.pdf").write_bytes(doc.tobytes())
+        doc.close()
+        created = self.req("post", "/matters/1/folders", json={"path": raw_dir, "label": "Contratti"})
+        self.assertEqual(retrieval.index_folder(created["folder"]["id"])["status"], "ready")
+        with db() as con:
+            lib = retrieval.tool_browse_library(con, 1)
+            rid = next(d["doc_id"] for d in lib["docs"] if d["name"] == "Contratto_Fornitura.pdf")
+            _, chunks, _ = retrieval.tool_read_pages(con, 1, rid, 1, 2)
+        return rid, chunks[0]["id"], chunks[1]["id"]
+
+    def test_answering_model_calls_the_retrieval_subagent_for_the_page_it_misses(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            rid, recesso_id, penale_id = self._contract_folder_with_the_penalty_on_page_two(raw_dir)
+            orchestrator.interpret.cache_clear()
+            plan_payload = {
+                "use_web": False,
+                "web_queries": [],
+                "use_retrieval": True,
+                "retrieval_reason": "Contratto collegato in archivio",
+            }
+            scout_steps = iter([
+                {"done": True, "calls": [
+                    {"tool": "read_pages", "doc_id": rid, "start_page": 1, "end_page": 1, "reason": "Pagina sul recesso"},
+                ]},
+                {"done": True, "calls": [
+                    {"tool": "read_pages", "doc_id": rid, "start_page": 2, "end_page": 2, "reason": "Pagina sulla penale"},
+                ]},
+            ])
+            answers = iter([
+                {
+                    "outcome": "missing",
+                    "text": "La clausola sul recesso rimanda a una penale che non ho tra le fonti.",
+                    "citations": [],
+                    "sourceRequest": "Articolo 14 sulla penale nel contratto di fornitura",
+                },
+                {
+                    "outcome": "documented",
+                    "text": f"Il recesso resta possibile [s{recesso_id}] con una penale [s{penale_id}].",
+                    "citations": [
+                        {"id": recesso_id, "quote": "preavviso di trenta giorni"},
+                        {"id": penale_id, "quote": "la penale ammonta a euro cinquemila"},
+                    ],
+                },
+            ])
+
+            def fake_generate(model, level, body, schema):
+                if "calls" in schema.get("properties", {}):
+                    return next(scout_steps)
+                return next(answers)
+
+            with (
+                patch("server.orchestrator.key", side_effect=lambda p="gemini": "gem-key" if p == "gemini" else ""),
+                patch("server.retrieval.key", return_value="gem-key"),
+                patch("server.assistant.key", return_value="gem-key"),
+                patch("server.orchestrator.interpret", return_value=plan_payload),
+                patch.object(gemini, "count", return_value={"used": 400, "limit": 100000, "estimated": False}),
+                patch.object(gemini, "generate", side_effect=fake_generate),
+            ):
+                turn = self.send("Posso recedere senza pagare penali?")
+
+            # La pagina 2 non era nel materiale del primo giro: c'e solo perche il modello l'ha chiesta.
+            self.assertEqual([s["page"] for s in turn["sources"]], [1, 2])
+            self.assertIn("[2]", turn["text"])
+            self.assertEqual(len([p for p in turn["plan"] if p["strategy"] == "read_pages"]), 2)
+            self.assertTrue(any("Richiesta di fonti" in line for line in turn["trace"]))
+            self.assertNotIn("sourceRequest", turn)
+
+    def test_a_second_request_in_a_row_does_not_reopen_the_retrieval_search(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            rid, recesso_id, _ = self._contract_folder_with_the_penalty_on_page_two(raw_dir)
+            orchestrator.interpret.cache_clear()
+            plan_payload = {
+                "use_web": False,
+                "web_queries": [],
+                "use_retrieval": True,
+                "retrieval_reason": "Contratto collegato in archivio",
+            }
+            answers = iter([
+                {
+                    "outcome": "missing",
+                    "text": "Mi manca la penale.",
+                    "citations": [],
+                    "sourceRequest": "Articolo 14 sulla penale",
+                },
+                {
+                    "outcome": "missing",
+                    "text": "Nelle fonti disponibili la penale non compare.",
+                    "citations": [],
+                    "sourceRequest": "Ancora l'articolo 14 sulla penale",
+                },
+            ])
+            scout_runs = []
+
+            def fake_generate(model, level, body, schema):
+                if "calls" in schema.get("properties", {}):
+                    scout_runs.append(body)
+                    return {"done": True, "calls": [
+                        {"tool": "read_pages", "doc_id": rid, "start_page": 1, "end_page": 1, "reason": "Pagina sul recesso"},
+                    ]}
+                return next(answers)
+
+            with (
+                patch("server.orchestrator.key", side_effect=lambda p="gemini": "gem-key" if p == "gemini" else ""),
+                patch("server.retrieval.key", return_value="gem-key"),
+                patch("server.assistant.key", return_value="gem-key"),
+                patch("server.orchestrator.interpret", return_value=plan_payload),
+                patch.object(gemini, "count", return_value={"used": 400, "limit": 100000, "estimated": False}),
+                patch.object(gemini, "generate", side_effect=fake_generate),
+            ):
+                turn = self.send("Posso recedere senza pagare penali?")
+
+            # Un solo richiamo del sub-agente oltre al giro iniziale, e la seconda richiesta diventa la risposta.
+            self.assertEqual(len(scout_runs), 2)
+            self.assertIn("non compare", turn["text"])
+            self.assertNotIn("sourceRequest", turn)
+
+
+
+    def test_the_scout_receives_the_previous_exchanges_of_an_elliptical_follow_up(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            rid, recesso_id, _ = self._contract_folder_with_the_penalty_on_page_two(raw_dir)
+            orchestrator.interpret.cache_clear()
+            plan_payload = {
+                "use_web": False,
+                "web_queries": [],
+                "use_retrieval": True,
+                "retrieval_reason": "Contratto collegato in archivio",
+            }
+            scout_bodies = []
+
+            def fake_generate(model, level, body, schema):
+                if "calls" in schema.get("properties", {}):
+                    scout_bodies.append(body)
+                    return {"done": True, "calls": [
+                        {"tool": "read_pages", "doc_id": rid, "start_page": 1, "end_page": 1, "reason": "Pagina sul recesso"},
+                    ]}
+                return {
+                    "outcome": "documented",
+                    "text": f"Il preavviso resta di trenta giorni [s{recesso_id}].",
+                    "citations": [{"id": recesso_id, "quote": "preavviso di trenta giorni"}],
+                }
+
+            with (
+                patch("server.orchestrator.key", side_effect=lambda p="gemini": "gem-key" if p == "gemini" else ""),
+                patch("server.retrieval.key", return_value="gem-key"),
+                patch("server.assistant.key", return_value="gem-key"),
+                patch("server.orchestrator.interpret", return_value=plan_payload),
+                patch.object(gemini, "count", return_value={"used": 400, "limit": 100000, "estimated": False}),
+                patch.object(gemini, "generate", side_effect=fake_generate),
+            ):
+                self.send("Quanto preavviso serve per il recesso?")
+                self.send("E nella versione precedente?")
+
+            self.assertEqual(len(scout_bodies), 2)
+            opening = scout_bodies[0]["contents"][0]["parts"][0]["text"]
+            self.assertNotIn("conversazione_precedente", opening)
+
+            follow_up = scout_bodies[1]["contents"][0]["parts"][0]["text"]
+            self.assertIn("Quanto preavviso serve per il recesso?", follow_up)
+            self.assertIn('"documenti_citati": ["Contratto_Fornitura.pdf"]', follow_up)
+            self.assertIn("conversazione_precedente", scout_bodies[1]["systemInstruction"]["parts"][0]["text"])
+
+
+
+    def test_an_unverifiable_citation_reopens_the_retrieval_search_once(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            rid, recesso_id, penale_id = self._contract_folder_with_the_penalty_on_page_two(raw_dir)
+            orchestrator.interpret.cache_clear()
+            plan_payload = {
+                "use_web": False,
+                "web_queries": [],
+                "use_retrieval": True,
+                "retrieval_reason": "Contratto collegato in archivio",
+            }
+            pages = iter([(1, 1), (2, 2), (1, 1)])
+            scout_runs = []
+            answers = iter([
+                # 1. Il giro di fonti previsto: il modello chiede la penale.
+                {
+                    "outcome": "missing",
+                    "text": "Mi manca la penale.",
+                    "citations": [],
+                    "sourceRequest": "Articolo 14 sulla penale",
+                },
+                # 2. Cita un ID che non esiste nel catalogo del turno: la verifica non passa.
+                {
+                    "outcome": "documented",
+                    "text": "Il recesso costa una penale [s999999].",
+                    "citations": [{"id": 999999, "quote": "penale"}],
+                },
+                # 3. Alla nuova verifica dichiara che il passaggio non c'e, invece di forzare la citazione.
+                {
+                    "outcome": "missing",
+                    "text": "Il preavviso non e fra le fonti che ho.",
+                    "citations": [],
+                    "sourceRequest": "La clausola sul preavviso di recesso",
+                },
+                # 4. Con il materiale riaperto cita per davvero.
+                {
+                    "outcome": "documented",
+                    "text": f"Il preavviso resta di trenta giorni [s{recesso_id}] e la penale e dovuta [s{penale_id}].",
+                    "citations": [
+                        {"id": recesso_id, "quote": "preavviso di trenta giorni"},
+                        {"id": penale_id, "quote": "la penale ammonta a euro cinquemila"},
+                    ],
+                },
+            ])
+
+            def fake_generate(model, level, body, schema):
+                if "calls" in schema.get("properties", {}):
+                    scout_runs.append(body)
+                    start, end = next(pages)
+                    return {"done": True, "calls": [
+                        {"tool": "read_pages", "doc_id": rid, "start_page": start, "end_page": end, "reason": "Lettura mirata"},
+                    ]}
+                return next(answers)
+
+            with (
+                patch("server.orchestrator.key", side_effect=lambda p="gemini": "gem-key" if p == "gemini" else ""),
+                patch("server.retrieval.key", return_value="gem-key"),
+                patch("server.assistant.key", return_value="gem-key"),
+                patch("server.orchestrator.interpret", return_value=plan_payload),
+                patch.object(gemini, "count", return_value={"used": 400, "limit": 100000, "estimated": False}),
+                patch.object(gemini, "generate", side_effect=fake_generate),
+            ):
+                turn = self.send("Posso recedere senza pagare penali?")
+
+            # Giro iniziale, richiesta del modello e ricerca riaperta dopo la verifica fallita.
+            self.assertEqual(len(scout_runs), 3)
+            self.assertEqual(
+                len([line for line in turn["trace"] if "Richiesta di fonti" in line]), 2
+            )
+            self.assertEqual([s["page"] for s in turn["sources"]], [1, 2])
+            self.assertIn("trenta giorni", turn["text"])
+
+
+
+    def test_a_model_that_keeps_failing_the_verification_stops_instead_of_looping(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            rid, _, _ = self._contract_folder_with_the_penalty_on_page_two(raw_dir)
+            orchestrator.interpret.cache_clear()
+            plan_payload = {
+                "use_web": False,
+                "web_queries": [],
+                "use_retrieval": True,
+                "retrieval_reason": "Contratto collegato in archivio",
+            }
+            scout_runs, answer_runs = [], []
+            asking = {"outcome": "missing", "text": "Mi manca.", "citations": [], "sourceRequest": "La penale"}
+            broken = {
+                "outcome": "documented",
+                "text": "Una penale e dovuta [s999999].",
+                "citations": [{"id": 999999, "quote": "penale"}],
+            }
+            # Chiede fonti, poi cita male, e non smette mai di citare male.
+            answers = iter([asking, broken, asking, broken, broken, broken, broken])
+
+            def fake_generate(model, level, body, schema):
+                if "calls" in schema.get("properties", {}):
+                    scout_runs.append(body)
+                    return {"done": True, "calls": [
+                        {"tool": "read_pages", "doc_id": rid, "start_page": 1, "end_page": 1, "reason": "Lettura mirata"},
+                    ]}
+                answer_runs.append(body)
+                return next(answers)
+
+            with (
+                patch("server.orchestrator.key", side_effect=lambda p="gemini": "gem-key" if p == "gemini" else ""),
+                patch("server.retrieval.key", return_value="gem-key"),
+                patch("server.assistant.key", return_value="gem-key"),
+                patch("server.orchestrator.interpret", return_value=plan_payload),
+                patch.object(gemini, "count", return_value={"used": 400, "limit": 100000, "estimated": False}),
+                patch.object(gemini, "generate", side_effect=fake_generate),
+            ):
+                response = self.client.post(
+                    f"/api/sessions/{self.session}/send", json=self.draft("Posso recedere senza penali?")
+                )
+
+            self.assertEqual(response.status_code, 502)
+            self.assertIn("non verificabili", response.json()["detail"])
+            # Due giri di fonti al massimo (quello previsto e quello di recupero) e cinque generazioni.
+            self.assertEqual(len(scout_runs), 3)
+            self.assertEqual(len(answer_runs), 5)
+            self.assertEqual(self.session_data()["turns"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
