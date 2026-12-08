@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import math
@@ -12,6 +13,20 @@ from .store import key
 
 BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 INCOMPLETE_RESPONSE = "Gemini non ha completato una risposta utilizzabile. Riprova o riformula la domanda."
+UNREACHABLE = "Gemini non raggiungibile. Verifica la connessione e riprova."
+
+# A transient failure throws away the whole turn, including the retrieval rounds
+# already paid for, so a call is repeated before the error reaches the person.
+# Only statuses that mean "not now" are repeated: a rejected request, an invalid
+# key or a missing model would fail again in exactly the same way.
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 3
+RETRY_DELAY = 0.5
+RETRY_DELAY_MAX = 8.0
+
+# A read that never finishes is not a blip: repeating it would only make the
+# person wait another full timeout, so only quick network failures are repeated.
+RETRY_SKIP = (httpx.ReadTimeout, httpx.WriteTimeout)
 
 
 def _check_status(res):
@@ -29,21 +44,48 @@ def _check_status(res):
         )
 
 
-def request(method, suffix, payload=None):
+def retry_delay(attempt, retry_after=None):
+    """Seconds before the next attempt: 0.5, then 1, unless the service asks for longer."""
+    delay = RETRY_DELAY * 2 ** attempt
     try:
-        res = httpx.request(
-            method,
-            BASE + suffix,
-            json=payload,
-            headers={"x-goog-api-key": key() or ""},
-            timeout=100,
-        )
-    except httpx.RequestError as e:
-        raise HTTPException(
-            503, "Gemini non raggiungibile. Verifica la connessione e riprova."
-        ) from e
-    _check_status(res)
-    return res.json()
+        if retry_after is not None:
+            delay = max(delay, float(retry_after))
+    except (TypeError, ValueError):
+        pass
+    return min(delay, RETRY_DELAY_MAX)
+
+
+def _again(res, last):
+    """Whether this error response is worth another attempt."""
+    return not last and res.is_error and res.status_code in RETRY_STATUS
+
+
+def _again_after(e, last):
+    """Whether this transport failure is worth another attempt."""
+    return not last and not isinstance(e, RETRY_SKIP)
+
+
+def request(method, suffix, payload=None):
+    for attempt in range(RETRY_ATTEMPTS):
+        last = attempt == RETRY_ATTEMPTS - 1
+        try:
+            res = httpx.request(
+                method,
+                BASE + suffix,
+                json=payload,
+                headers={"x-goog-api-key": key() or ""},
+                timeout=100,
+            )
+        except httpx.RequestError as e:
+            if not _again_after(e, last):
+                raise HTTPException(503, UNREACHABLE) from e
+            time.sleep(retry_delay(attempt))
+            continue
+        if _again(res, last):
+            time.sleep(retry_delay(attempt, res.headers.get("Retry-After")))
+            continue
+        _check_status(res)
+        return res.json()
 
 
 @lru_cache(maxsize=4)
@@ -127,28 +169,42 @@ def transcribe(model, mime, audio):
 
 
 async def stream_responses(model, level, body, schema, api_key):
-    try:
-        async with httpx.AsyncClient(timeout=100) as client:
-            async with client.stream(
-                "POST", BASE + model + ":streamGenerateContent",
-                params={"alt": "sse"},
-                headers={"x-goog-api-key": api_key, "Accept": "text/event-stream"},
-                json=generation_payload(level, body, schema),
-            ) as response:
-                _check_status(response)
-                data = []
-                async for line in response.aiter_lines():
-                    if line.startswith("data:"):
-                        data.append(line[5:].lstrip(" "))
-                    elif not line and data:
+    # Another attempt is only possible while nothing has been handed downstream:
+    # once a frame is out, the caller is already writing the answer to the person.
+    for attempt in range(RETRY_ATTEMPTS):
+        last = attempt == RETRY_ATTEMPTS - 1
+        started = False
+        try:
+            async with httpx.AsyncClient(timeout=100) as client:
+                async with client.stream(
+                    "POST", BASE + model + ":streamGenerateContent",
+                    params={"alt": "sse"},
+                    headers={"x-goog-api-key": api_key, "Accept": "text/event-stream"},
+                    json=generation_payload(level, body, schema),
+                ) as response:
+                    if _again(response, last):
+                        await asyncio.sleep(
+                            retry_delay(attempt, response.headers.get("Retry-After"))
+                        )
+                        continue
+                    _check_status(response)
+                    data = []
+                    async for line in response.aiter_lines():
+                        if line.startswith("data:"):
+                            data.append(line[5:].lstrip(" "))
+                        elif not line and data:
+                            started = True
+                            yield json.loads("\n".join(data))
+                            data.clear()
+                    if data:
                         yield json.loads("\n".join(data))
-                        data.clear()
-                if data:
-                    yield json.loads("\n".join(data))
-    except httpx.RequestError as e:
-        raise HTTPException(503, "Connessione a Gemini interrotta. Riprova.") from e
-    except ValueError as e:
-        raise HTTPException(502, INCOMPLETE_RESPONSE) from e
+            return
+        except httpx.RequestError as e:
+            if started or not _again_after(e, last):
+                raise HTTPException(503, "Connessione a Gemini interrotta. Riprova.") from e
+            await asyncio.sleep(retry_delay(attempt))
+        except ValueError as e:
+            raise HTTPException(502, INCOMPLETE_RESPONSE) from e
 
 
 # Decode only complete JSON string units. A supplementary code point can be

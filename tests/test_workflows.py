@@ -14,6 +14,7 @@ from uuid import uuid4
 import pymupdf
 import httpx
 from docx import Document
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from PIL import Image
@@ -2351,6 +2352,146 @@ class Workflows(unittest.TestCase):
             self.assertEqual(len(scout_runs), 3)
             self.assertEqual(len(answer_runs), 5)
             self.assertEqual(self.session_data()["turns"], [])
+
+    def test_the_wait_between_two_attempts_grows_and_follows_the_service(self):
+        self.assertEqual(gemini.retry_delay(0), 0.5)
+        self.assertEqual(gemini.retry_delay(1), 1.0)
+        # Quando il servizio dice quanto aspettare, la sua richiesta vince se e' piu' lunga.
+        self.assertEqual(gemini.retry_delay(0, "3"), 3.0)
+        self.assertEqual(gemini.retry_delay(0, "0.1"), 0.5)
+        self.assertEqual(gemini.retry_delay(0, "900"), gemini.RETRY_DELAY_MAX)
+        # Retry-After puo' arrivare come data: non si interpreta, si tiene l'attesa calcolata.
+        self.assertEqual(gemini.retry_delay(1, "Mon, 01 Jan 2035 00:00:00 GMT"), 1.0)
+
+    def test_a_passing_gemini_failure_is_repeated_instead_of_losing_the_turn(self):
+        esiti = [
+            httpx.ConnectError("rete assente"),
+            httpx.Response(429, json={}, headers={"Retry-After": "2"},
+                           request=httpx.Request("POST", "https://g")),
+            httpx.Response(200, json={"totalTokens": 11},
+                           request=httpx.Request("POST", "https://g")),
+        ]
+        chiamate = []
+
+        def transport(method, url, **kwargs):
+            chiamate.append(url)
+            esito = esiti[len(chiamate) - 1]
+            if isinstance(esito, Exception):
+                raise esito
+            return esito
+
+        with (
+            patch.object(gemini, "retry_delay", return_value=0) as attesa,
+            patch.object(gemini.httpx, "request", side_effect=transport),
+        ):
+            out = gemini.request("POST", "modello:countTokens", {"a": 1})
+
+        self.assertEqual(out, {"totalTokens": 11})
+        self.assertEqual(len(chiamate), 3)
+        # Un'attesa per ogni ripetizione, con il numero del tentativo e cio' che chiede il servizio.
+        self.assertEqual([c.args for c in attesa.call_args_list], [(0,), (1, "2")])
+
+    def test_a_refused_request_or_a_silent_read_is_not_repeated(self):
+        rifiutata = httpx.Response(401, json={}, request=httpx.Request("POST", "https://g"))
+        with (
+            patch.object(gemini, "retry_delay", return_value=0),
+            patch.object(gemini.httpx, "request", return_value=rifiutata) as chiamata,
+        ):
+            with self.assertRaises(HTTPException) as chiave:
+                gemini.request("POST", "modello:generateContent", {})
+        self.assertEqual(chiamata.call_count, 1)
+        self.assertIn("Chiave Gemini non valida", chiave.exception.detail)
+
+        # Una lettura rimasta muta per tutto il timeout non e' un inciampo: ripeterla
+        # farebbe solo aspettare un altro timeout intero.
+        with (
+            patch.object(gemini, "retry_delay", return_value=0),
+            patch.object(gemini.httpx, "request", side_effect=httpx.ReadTimeout("muta")) as muta,
+        ):
+            with self.assertRaises(HTTPException) as caduta:
+                gemini.request("POST", "modello:generateContent", {})
+        self.assertEqual(muta.call_count, 1)
+        self.assertEqual(caduta.exception.status_code, 503)
+
+    def test_a_quota_that_stays_exhausted_gives_up_with_its_own_message(self):
+        esaurita = httpx.Response(429, json={}, request=httpx.Request("POST", "https://g"))
+        with (
+            patch.object(gemini, "retry_delay", return_value=0),
+            patch.object(gemini.httpx, "request", return_value=esaurita) as chiamata,
+        ):
+            with self.assertRaises(HTTPException) as quota:
+                gemini.request("POST", "modello:generateContent", {})
+        self.assertEqual(chiamata.call_count, gemini.RETRY_ATTEMPTS)
+        self.assertIn("Quota Gemini esaurita", quota.exception.detail)
+
+    def test_a_stream_refused_before_the_first_frame_starts_over(self):
+        pacchetti = [
+            {"candidates": [{"content": {"parts": [{"text": '{"text": "Risposta"}'}]},
+                             "finishReason": "STOP"}]},
+        ]
+        corpo = "".join("data: " + json.dumps(p) + "\r\n\r\n" for p in pacchetti)
+        tentativi = []
+
+        def transport(request):
+            tentativi.append(request.url.path)
+            if len(tentativi) == 1:
+                return httpx.Response(503, json={})
+            return httpx.Response(200, text=corpo,
+                                  headers={"content-type": "text/event-stream"})
+
+        make_client = httpx.AsyncClient
+
+        async def leggi():
+            return [frame async for frame in gemini.stream_responses(
+                "modello", "low", {"contents": []}, {}, "chiave")]
+
+        with (
+            patch.object(gemini, "retry_delay", return_value=0),
+            patch.object(gemini.httpx, "AsyncClient", side_effect=lambda **kwargs: make_client(
+                transport=httpx.MockTransport(transport), **kwargs,
+            )),
+        ):
+            frames = asyncio.run(leggi())
+
+        self.assertEqual(len(tentativi), 2)
+        self.assertEqual(frames, pacchetti)
+
+    def test_a_stream_that_breaks_after_the_first_frame_is_not_started_over(self):
+        pacchetto = {"candidates": [{"content": {"parts": [{"text": "Prima parte"}]}}]}
+        tentativi = []
+
+        async def corpo_interrotto():
+            yield ("data: " + json.dumps(pacchetto) + "\r\n\r\n").encode()
+            raise httpx.ReadError("connessione caduta")
+
+        def transport(request):
+            tentativi.append(request.url.path)
+            return httpx.Response(200, content=corpo_interrotto(),
+                                  headers={"content-type": "text/event-stream"})
+
+        emesso = []
+
+        async def leggi():
+            async for frame in gemini.stream_responses(
+                "modello", "low", {"contents": []}, {}, "chiave"
+            ):
+                emesso.append(frame)
+
+        make_client = httpx.AsyncClient
+        with (
+            patch.object(gemini, "retry_delay", return_value=0),
+            patch.object(gemini.httpx, "AsyncClient", side_effect=lambda **kwargs: make_client(
+                transport=httpx.MockTransport(transport), **kwargs,
+            )),
+        ):
+            with self.assertRaises(HTTPException) as caduta:
+                asyncio.run(leggi())
+
+        # Un frame e' gia' uscito: chi chiama sta scrivendo la risposta alla persona,
+        # quindi il turno non si rifa' da capo e l'errore arriva cosi' com'e'.
+        self.assertEqual(len(tentativi), 1)
+        self.assertEqual(emesso, [pacchetto])
+        self.assertEqual(caduta.exception.status_code, 503)
 
 
 if __name__ == "__main__":
