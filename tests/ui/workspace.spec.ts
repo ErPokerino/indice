@@ -26,12 +26,19 @@ test("dalla risposta al documento originale, anche su mobile", async ({
   // Il riferimento in linea deve avere un riquadro vero: col line-height azzerato
   // ereditato dal <sup> restava alto 2px e si vedeva una barretta al posto del numero.
   const inlineCite = page.locator(".answer sup button", { hasText: "[1]" }).first();
-  expect((await inlineCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
+  // La misura va riprovata: subito dopo il commit di React l'elemento ha gia' il
+  // suo layout ma non ancora i content quads, e boundingBox() restituisce null
+  // per un istante (una misura secca falliva circa una volta su dodici).
+  await expect(async () => {
+    expect((await inlineCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
+  }).toPass({ timeout: 5000 });
   await inlineCite.click();
   // Anche da attivo (testo bianco su fondo pieno) il numero resta leggibile
   const activeCite = page.locator(".answer sup button.active-inline-cite").first();
   await expect(activeCite).toHaveText("[1]");
-  expect((await activeCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
+  await expect(async () => {
+    expect((await activeCite.boundingBox())?.height ?? 0).toBeGreaterThan(12);
+  }).toPass({ timeout: 5000 });
   const pageField = page.getByRole("spinbutton", { name: /Vai alla pagina/ });
   await expect(pageField).toHaveValue("4");
   await expect(page.locator(".reader-page-jump")).toContainText("di 4");
