@@ -1,0 +1,72 @@
+name: Verifica
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+concurrency:
+  group: verifica-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verifica:
+    # La suite non dipende da Windows: i percorsi nei test passano da
+    # os.tmpdir()/tempfile e l'unico ramo os.name == "nt" del server ha la
+    # controparte POSIX. I comandi del README usano npm.cmd/npx.cmd solo
+    # perche' la documentazione di avvio e' per Windows.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installa uv e Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Installa Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Dipendenze Python
+        run: uv sync --locked --python 3.12
+
+      - name: Dipendenze npm
+        run: npm ci
+
+      - name: Compila il frontend
+        run: npm run build
+
+      - name: Test Python
+        # tests/test_live_gemini.py si salta da se' senza chiave Gemini:
+        # nessun secret necessario.
+        run: uv run --no-sync python -m unittest discover -s tests -v
+
+      - name: Browser per Playwright
+        # playwright.config.ts usa channel: "chrome", quindi serve Google
+        # Chrome stable, non il Chromium incluso.
+        run: npx playwright install --with-deps chrome
+
+      - name: Test Playwright
+        run: npx playwright test
+
+      - name: Esito Playwright
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+          if-no-files-found: ignore
