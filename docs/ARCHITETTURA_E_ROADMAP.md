@@ -21,6 +21,7 @@ L'area **Retrieval** consente di sfogliare il filesystem locale (visualizzando s
 | Priorità | Requisiti aperti |
 | --- | --- |
 | Prossimo | **OCR opzionale** sui PDF scansionati per abilitare ricerca lessicale (`search_text`) e highlight dei passaggi sulla pagina. |
+| Prossimo | **Espansione dei termini nell'indice**: FTS5 è tokenizzato con `unicode61` senza stemming, quindi «disdetta» non trova la pagina che dice «disdire». `tests/test_recall.py` misura il divario sul corpus di valutazione: 8/8 sulle domande letterali e 3/3 su quelle numeriche, 1/4 sulla morfologia e 1/3 sui sinonimi. Oggi il sub-agente compensa riformulando, quindi è un intervento su costo, latenza e robustezza su archivi grandi, non sulla correttezza immediata. |
 | Dopo | Modalità **ricerca approfondita**: lo stesso loop del sub-agente con budget più ampi (più iterazioni, più pagine, oltre i 25 s di wall clock) quando l'utente chiede un'analisi esaustiva invece della risposta rapida in chat. |
 | Dopo | Revisione tabellare multi-documento con approvazione per cella ed export Excel. |
 | Dopo | Versioni documentali citabili, confronto clausole e revisione da playbook. |
